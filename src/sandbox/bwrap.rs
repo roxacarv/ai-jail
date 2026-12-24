@@ -3,6 +3,7 @@ use crate::output;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -19,6 +20,13 @@ const SYSTEMD_USER_BUS_SUBPATH: &str = "bus";
 /// — keep the two in sync via this shared constant.
 pub(crate) const SYSTEMD_USER_SUBPATHS: &[&str] =
     &[SYSTEMD_USER_BUS_SUBPATH, "systemd/private"];
+/// Audio server sockets (relative to `XDG_RUNTIME_DIR`) that `--audio`
+/// exposes: PipeWire's client and manager sockets and the PulseAudio
+/// compat socket. Also granted read-write by Landlock
+/// (`collect_normal_paths_with_mounted_paths`) — keep the two in sync
+/// via the shared `audio_socket_paths` helper.
+pub(crate) const AUDIO_SOCKET_SUBPATHS: &[&str] =
+    &["pipewire-0", "pipewire-0-manager", "pulse/native"];
 
 #[derive(Debug, Clone)]
 enum Mount {
@@ -63,6 +71,29 @@ enum Mount {
 }
 
 impl Mount {
+    #[cfg(not(test))]
+    fn host_exposures(&self) -> Vec<(&Path, &Path, bool)> {
+        match self {
+            Mount::RoBind { src, dest } | Mount::FileRoBind { src, dest } => {
+                vec![(src, dest, false)]
+            }
+            Mount::Bind { src, dest } | Mount::DevBind { src, dest } => {
+                vec![(src, dest, true)]
+            }
+            Mount::Overlay {
+                lower,
+                upper,
+                work,
+                dest,
+            } => vec![
+                (lower, dest, false),
+                (upper, dest, true),
+                (work, dest, true),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
     fn dest(&self) -> &Path {
         match self {
             Mount::RoBind { dest, .. }
@@ -164,6 +195,10 @@ struct MountSet {
     base: Vec<Mount>,
     sys_masks: Vec<Mount>,
     home_dotfiles: Vec<Mount>,
+    devin_env: Vec<(String, String)>,
+    /// Devin state roots are read-write; the installation below its data
+    /// root is remounted read-only afterward.
+    devin_state: Vec<Mount>,
     config_hide: Vec<Mount>,
     cache_hide: Vec<Mount>,
     local_overrides: Vec<Mount>,
@@ -172,16 +207,24 @@ struct MountSet {
     command_binary: Vec<Mount>,
     git_worktree: Vec<Mount>,
     gpu: Vec<Mount>,
+    kvm: Vec<Mount>,
     docker: Vec<Mount>,
+    docker_env: Vec<(String, String)>,
     tailscale: Vec<Mount>,
     shm: Vec<Mount>,
     display: Vec<Mount>,
     display_env: Vec<(String, String)>,
+    audio: Vec<Mount>,
+    audio_env: Vec<(String, String)>,
     systemd_user: Vec<Mount>,
     systemd_env: Vec<(String, String)>,
     ssh_agent: Vec<Mount>,
     ssh_env: Vec<(String, String)>,
     claude_env: Vec<(String, String)>,
+    /// Forced proxy environment in filtered-egress mode
+    /// (http_proxy/https_proxy/all_proxy + a no_proxy that names only
+    /// loopback, and only when a port is forwarded), empty otherwise.
+    proxy_env: Vec<(String, String)>,
     pictures: Vec<Mount>,
     browser_state: Vec<Mount>,
     extra: Vec<Mount>,
@@ -191,11 +234,13 @@ struct MountSet {
     /// project directory. Applied after the project bind — bwrap gives
     /// the later mount precedence, so emitting these earlier would let
     /// the read-write project bind silently shadow them (#83).
+    devin_state_inside: Vec<Mount>,
     extra_inside: Vec<Mount>,
     /// `--overlay-map` mounts inside the project directory; same
     /// shadowing rule as `extra_inside` (#83). Without this, writes
     /// bypassed the copy-on-write layer and landed in the real files.
     overlay_inside: Vec<Mount>,
+    git_metadata_protect: Vec<Mount>,
     mask: Vec<Mount>,
     deny: Vec<Mount>,
     /// tmpfs that hides the on-host overlay upper/work storage from
@@ -205,17 +250,42 @@ struct MountSet {
 }
 
 impl MountSet {
-    fn ordered_mounts(&self) -> [&[Mount]; 25] {
+    #[cfg(not(test))]
+    fn validate_trusted_store_exclusion(
+        &self,
+        linked_global: Option<&Path>,
+    ) -> Result<(), String> {
+        crate::config_store::validate_resolved_exposures(
+            self.ordered_mounts()
+                .into_iter()
+                .flatten()
+                .flat_map(Mount::host_exposures),
+            self.mask.iter().chain(self.deny.iter()).map(Mount::dest),
+            linked_global,
+        )
+    }
+
+    fn landlock_map_mounts(&self) -> impl Iterator<Item = &Mount> {
+        self.devin_state
+            .iter()
+            .chain(self.devin_state_inside.iter())
+            .chain(self.extra.iter())
+            .chain(self.extra_inside.iter())
+    }
+    fn ordered_mounts(&self) -> [&[Mount]; 30] {
         [
             &self.base,
             &self.sys_masks,
             &self.gpu,
+            &self.kvm,
             &self.docker,
             &self.tailscale,
             &self.shm,
             &self.display,
+            &self.audio,
             &self.systemd_user,
             &self.home_dotfiles,
+            &self.devin_state,
             &self.config_hide,
             &self.cache_hide,
             &self.local_overrides,
@@ -227,8 +297,10 @@ impl MountSet {
             &self.extra,
             &self.overlay,
             &self.project,
+            &self.devin_state_inside,
             &self.extra_inside,
             &self.overlay_inside,
+            &self.git_metadata_protect,
             &self.mask,
             &self.deny,
             &self.overlay_hide,
@@ -268,7 +340,12 @@ impl MountSet {
             args.push("--new-session".into());
         }
 
-        if !network_enabled {
+        // Lockdown always isolates the network namespace, even if --network
+        // was also passed: lockdown is the maximum-isolation posture and must
+        // not fail open on kernels without Landlock V4 net enforcement.
+        // Filtered egress is unaffected — it runs with --no-network
+        // (network_enabled == false), so this branch already applied.
+        if !network_enabled || lockdown {
             args.push("--unshare-net".into());
         }
 
@@ -320,8 +397,18 @@ impl MountSet {
             // their sockets stayed bound, so --display bound the Wayland
             // socket to a client that could not be told where it was, and
             // --systemd-user did the same with the session bus (#122).
-            // This is also where ssh/claude/PS1 already sit, below.
+            // This is also where audio/ssh/claude/PS1 already sit, below.
             for (key, val) in &self.display_env {
+                args.push("--setenv".into());
+                args.push(key.clone());
+                args.push(val.clone());
+            }
+            for (key, val) in &self.audio_env {
+                args.push("--setenv".into());
+                args.push(key.clone());
+                args.push(val.clone());
+            }
+            for (key, val) in &self.docker_env {
                 args.push("--setenv".into());
                 args.push(key.clone());
                 args.push(val.clone());
@@ -348,6 +435,23 @@ impl MountSet {
             args.push(key.clone());
             args.push(val.clone());
         }
+        if !lockdown {
+            for (key, val) in &self.devin_env {
+                args.extend(["--setenv".into(), key.clone(), val.clone()]);
+            }
+        }
+
+        // Filtered egress proxy env (always, even in lockdown). Must
+        // follow env_args like the other capability env (#122): bwrap
+        // applies --setenv in order, so these forced values also win
+        // over a user-supplied `--env http_proxy=...` -- in filtered
+        // mode the child must not be told to use a different proxy,
+        // and no_proxy must not exempt anything beyond loopback.
+        for (key, val) in &self.proxy_env {
+            args.push("--setenv".into());
+            args.push(key.clone());
+            args.push(val.clone());
+        }
 
         args.extend([
             "--setenv".into(),
@@ -364,9 +468,11 @@ impl MountSet {
 
 /// bwrap environment arguments for normal (non-lockdown) mode.
 ///
-/// Full inheritance (`--inherit-env`) keeps the host environment as
-/// bwrap would by default, with env_pass entries forced verbatim via
-/// `--setenv` (winning over the `--unsetenv` hardening above). The
+/// Full inheritance (`--inherit-env`) recreates the host environment through
+/// explicit `--setenv` arguments, with env_pass entries forced verbatim
+/// (winning over the inherited values). The outer bwrap process itself is
+/// launched with an empty environment so host-only values are not readable
+/// through its `/proc/<pid>/environ`. The
 /// default filters to the safe allowlist: `--clearenv` followed by a
 /// `--setenv` per kept variable.
 ///
@@ -379,7 +485,7 @@ fn env_args(inherit_env: bool, env_pass: &[String]) -> Vec<String> {
     let host_env: Vec<(String, String)> = std::env::vars().collect();
     let mut args = Vec::new();
     if inherit_env {
-        let mut env = Vec::new();
+        let mut env = host_env.clone();
         crate::config::apply_env_pass(&mut env, env_pass, &host_env);
         for (name, value) in env {
             args.extend(["--setenv".into(), name, value]);
@@ -391,8 +497,34 @@ fn env_args(inherit_env: bool, env_pass: &[String]) -> Vec<String> {
         {
             args.extend(["--setenv".into(), name, value]);
         }
+        for (name, value) in login_name_env(env_pass) {
+            args.extend(["--setenv".into(), name.into(), value]);
+        }
     }
     args
+}
+
+/// `USER` and `LOGNAME` for the filtered environment, from the passwd
+/// entry of the invoking uid: the same name `whoami`, `id -un` and the
+/// shell prompt already read from the jail's `/etc/passwd`, so this
+/// exposes nothing new. Without them, everything that reads `$USER`
+/// (`/tmp/$USER` paths, the `psql` default role, shell prompts and
+/// titles) sees an empty name. A name chosen with `--env` wins.
+fn login_name_env(env_pass: &[String]) -> Vec<(&'static str, String)> {
+    let Ok(Some(user)) = nix::unistd::User::from_uid(nix::unistd::getuid())
+    else {
+        return Vec::new();
+    };
+    ["USER", "LOGNAME"]
+        .into_iter()
+        .filter(|var| {
+            !env_pass.iter().any(|entry| {
+                crate::config::parse_env_entry(entry)
+                    .is_ok_and(|(name, _)| name == *var)
+            })
+        })
+        .map(|var| (var, user.name.clone()))
+        .collect()
 }
 
 struct MountSources<'a> {
@@ -402,6 +534,10 @@ struct MountSources<'a> {
     empty_path: &'a Path,
     deny_file_path: &'a Path,
     deny_dir_path: &'a Path,
+    /// Whether discovery may create the host-side directories a mount
+    /// needs (the soft browser profile, overlay layer storage). `--dry-run`
+    /// turns it off: it prints the same mounts without creating them.
+    create_dirs: bool,
 }
 
 impl<'a> MountSources<'a> {
@@ -413,6 +549,7 @@ impl<'a> MountSources<'a> {
             empty_path: guard.empty_path(),
             deny_file_path: guard.deny_file_path(),
             deny_dir_path: guard.deny_dir_path(),
+            create_dirs: true,
         }
     }
 
@@ -429,6 +566,7 @@ impl<'a> MountSources<'a> {
             empty_path,
             deny_file_path: empty_path,
             deny_dir_path: empty_path,
+            create_dirs: true,
         }
     }
 }
@@ -575,10 +713,11 @@ fn self_binary_path() -> Option<PathBuf> {
 
 pub(crate) fn bwrap_binary_path() -> Result<PathBuf, String> {
     let mut override_error: Option<String> = None;
+    let mut rejected: Vec<(PathBuf, String)> = Vec::new();
 
     if let Some(raw) = std::env::var_os(BWRAP_ENV_VAR) {
         let p = PathBuf::from(raw);
-        if let Some(path) = trusted_bwrap_path(&p) {
+        if let Some(path) = trusted_bwrap_candidate(&p, &mut rejected) {
             return Ok(path);
         }
         output::security_warn(
@@ -592,7 +731,7 @@ pub(crate) fn bwrap_binary_path() -> Result<PathBuf, String> {
 
     for candidate in BWRAP_CANDIDATES {
         let p = PathBuf::from(candidate);
-        if let Some(path) = trusted_bwrap_path(&p) {
+        if let Some(path) = trusted_bwrap_candidate(&p, &mut rejected) {
             return Ok(path);
         }
     }
@@ -600,24 +739,47 @@ pub(crate) fn bwrap_binary_path() -> Result<PathBuf, String> {
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join("bwrap");
-            if let Some(path) = trusted_bwrap_path(&candidate) {
+            if let Some(path) =
+                trusted_bwrap_candidate(&candidate, &mut rejected)
+            {
                 return Ok(path);
             }
         }
     }
 
-    let mut msg = String::from(
-        "bwrap (bubblewrap) not found in trusted locations. Install it:\n  \
-         Arch: pacman -S bubblewrap\n  \
-         Debian/Ubuntu: apt install bubblewrap\n  \
-         Fedora: dnf install bubblewrap\n\
-         Or set BWRAP_BIN=/absolute/path/to/bwrap",
-    );
+    Err(bwrap_lookup_error(&rejected, override_error))
+}
+
+fn bwrap_lookup_error(
+    rejected: &[(PathBuf, String)],
+    override_error: Option<String>,
+) -> String {
+    let mut msg = if rejected.is_empty() {
+        String::from(
+            "bwrap (bubblewrap) not found in trusted locations. Install it:\n  \
+             Arch: pacman -S bubblewrap\n  \
+             Debian/Ubuntu: apt install bubblewrap\n  \
+             Fedora: dnf install bubblewrap\n\
+             Or set BWRAP_BIN=/absolute/path/to/bwrap",
+        )
+    } else {
+        let mut msg = String::from(
+            "bwrap (bubblewrap) was found but failed trusted binary \
+             validation. ai-jail only runs a bwrap that is an executable \
+             file owned by root (or in a protected Nix store) and not \
+             writable by group or others:",
+        );
+        for (_, line) in rejected {
+            msg.push_str("\n  ");
+            msg.push_str(line);
+        }
+        msg
+    };
     if let Some(err) = override_error {
         msg.push('\n');
         msg.push_str(&err);
     }
-    Err(msg)
+    msg
 }
 
 /// Use --new-session only when stdin is NOT a terminal.
@@ -642,18 +804,101 @@ fn should_use_new_session() -> bool {
     !crate::statusbar::is_active() && !std::io::stdin().is_terminal()
 }
 
-fn trusted_bwrap_path(path: &Path) -> Option<PathBuf> {
+/// Trusted system copy of the helper `name`, under the same ownership rules
+/// as bwrap. Never a PATH lookup: the supervisor runs it outside the
+/// sandbox, so a copy planted in a writable PATH entry must not win.
+pub(crate) fn trusted_system_binary(name: &str) -> Option<PathBuf> {
+    if name.contains('/') {
+        return None;
+    }
+    let mut rejected = Vec::new();
+    [
+        "/usr/bin",
+        "/bin",
+        "/usr/local/bin",
+        "/run/current-system/sw/bin",
+    ]
+    .iter()
+    .find_map(|dir| {
+        trusted_bwrap_candidate(&Path::new(dir).join(name), &mut rejected)
+    })
+}
+
+/// Returns the canonical path when `path` is a trusted bwrap. A candidate
+/// that exists but is refused is recorded in `rejected` (once per canonical
+/// path) with the reason, so the final error can say it was found rather
+/// than "not found".
+fn trusted_bwrap_candidate(
+    path: &Path,
+    rejected: &mut Vec<(PathBuf, String)>,
+) -> Option<PathBuf> {
     let canonical = path.canonicalize().ok()?;
     let metadata = canonical.metadata().ok()?;
     let in_nix_store = canonical.starts_with(NIX_STORE)
         && nix_store_is_protected(Path::new(NIX_STORE));
-    trusted_binary_metadata(
+    let (is_file, uid, mode) = (
         metadata.file_type().is_file(),
         metadata.uid(),
         metadata.mode(),
-        in_nix_store,
-    )
-    .then_some(canonical)
+    );
+    if trusted_binary_metadata(is_file, uid, mode, in_nix_store) {
+        return Some(canonical);
+    }
+    if rejected.iter().any(|(seen, _)| *seen == canonical) {
+        return None;
+    }
+
+    let shown = if canonical == path {
+        path.display().to_string()
+    } else {
+        format!("{} -> {}", path.display(), canonical.display())
+    };
+    let line = format!(
+        "{shown}: {}",
+        untrusted_binary_reason(
+            is_file,
+            uid,
+            mode,
+            in_nix_store,
+            overflow_uid()
+        )
+    );
+    rejected.push((canonical, line));
+    None
+}
+
+/// The kernel's overflow uid: what `stat` reports, inside a user
+/// namespace, for an owner that namespace does not map (usually 65534).
+fn overflow_uid() -> Option<u32> {
+    std::fs::read_to_string("/proc/sys/kernel/overflowuid")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+}
+
+/// Why `trusted_binary_metadata` refused a binary, for the error message.
+fn untrusted_binary_reason(
+    is_file: bool,
+    uid: u32,
+    mode: u32,
+    in_nix_store: bool,
+    overflow_uid: Option<u32>,
+) -> String {
+    let perms = mode & 0o7777;
+    if !is_file {
+        "not a regular file".into()
+    } else if mode & 0o111 == 0 {
+        format!("not executable (mode {perms:04o})")
+    } else if uid == 0 || in_nix_store {
+        format!("writable by group or others (mode {perms:04o})")
+    } else if overflow_uid == Some(uid) {
+        format!(
+            "owned by uid {uid} (the overflow uid), not root. Inside a user \
+             namespace that does not map root, such as a rootless \
+             container, a root-owned file shows up as this uid"
+        )
+    } else {
+        format!("owned by uid {uid}, not root")
+    }
 }
 
 /// Whether the Nix store itself is beyond the reach of whoever runs
@@ -667,7 +912,8 @@ fn trusted_bwrap_path(path: &Path) -> Option<PathBuf> {
 /// safe — a member may create new store paths but cannot replace someone
 /// else's — so `nix_store_metadata_is_protected` explicitly requires it on
 /// group-writable stores. A store owned by a non-root user (e.g. a single-user
-/// install) must carry no write bits at all.
+/// install) is never protected: its owner can restore write permission even
+/// when the current mode has no write bits.
 fn nix_store_is_protected(store: &Path) -> bool {
     store.metadata().is_ok_and(|m| {
         m.is_dir() && nix_store_metadata_is_protected(m.uid(), m.mode())
@@ -681,11 +927,7 @@ fn nix_store_metadata_is_protected(uid: u32, mode: u32) -> bool {
         return false;
     }
 
-    if uid == 0 || uid == 65534 {
-        mode & 0o002 == 0
-    } else {
-        mode & 0o222 == 0
-    }
+    (uid == 0 || uid == 65534) && mode & 0o002 == 0
 }
 
 fn trusted_binary_metadata(
@@ -1082,10 +1324,26 @@ fn resolv_has_tailscale_magicdns_domain(contents: &[u8]) -> bool {
 
 fn resolve_landlock_wrapper(
     config: &Config,
+    teardown_report: bool,
 ) -> Result<Option<PathBuf>, String> {
     if !config.landlock_enabled()
         && !config.seccomp_enabled()
         && !config.rlimits_enabled()
+        // Filtered egress has new work for the wrapper even with every
+        // restriction control off: spawning the in-sandbox proxy bridge
+        // before the agent execs.
+        && config.network_mode() != crate::config::NetworkMode::Filtered
+        // Port forwards and publishes need it for the same reason: their
+        // bridges.
+        && config.forward_ports().is_empty()
+        && config.publish_ports().is_empty()
+        // Explicit limits and the CPU set are applied only by the
+        // wrapper; skipping it would drop them while `--dry-run` and the
+        // audit record still report them.
+        && config.rlimit.is_empty()
+        && config.cpus.is_none()
+        // A teardown report needs the wrapper as the command's sub-reaper.
+        && !teardown_report
     {
         return Ok(None);
     }
@@ -1103,6 +1361,23 @@ fn landlock_wrapper_args(
     config: &Config,
     map_args: &[String],
     verbose: bool,
+    teardown_report_fd: Option<String>,
+) -> Vec<String> {
+    landlock_wrapper_args_with_ecryptfs(
+        config,
+        map_args,
+        verbose,
+        teardown_report_fd,
+        &[],
+    )
+}
+
+fn landlock_wrapper_args_with_ecryptfs(
+    config: &Config,
+    map_args: &[String],
+    verbose: bool,
+    teardown_report_fd: Option<String>,
+    ecryptfs_lower_fds: &[std::os::fd::RawFd],
 ) -> Vec<String> {
     let mut args = vec![
         LANDLOCK_WRAPPER_DEST.into(),
@@ -1128,7 +1403,9 @@ fn landlock_wrapper_args(
     // Forward the network capability so the inner wrapper's seccomp filter
     // can make the same decision the outer process did. Landlock's network
     // rules key on lockdown and allowed ports, never on this, so forwarding
-    // it cannot loosen them.
+    // it cannot loosen them. Filtered egress forwards --no-network: the
+    // child only needs loopback TCP to the bridge, so the seccomp netlink
+    // carve-out stays off exactly as in network-off mode.
     args.push(if config.network_enabled() {
         "--network".into()
     } else {
@@ -1144,11 +1421,28 @@ fn landlock_wrapper_args(
     } else {
         "--no-rlimits".into()
     });
+    // Explicit limits travel to the wrapper, which recomputes the same
+    // `rlimits::effective()` set and applies it inside the sandbox.
+    for (name, value) in &config.rlimit {
+        args.push("--rlimit".into());
+        args.push(format!("{name}={value}"));
+    }
+    // --cpus: the wrapper pins itself to these CPUs right before its
+    // seccomp filter, which then refuses sched_setaffinity.
+    if let Some(cpus) = &config.cpus {
+        args.push("--cpus".into());
+        args.push(cpus.clone());
+    }
 
     args.push(if config.gpu_enabled() {
         "--gpu".into()
     } else {
         "--no-gpu".into()
+    });
+    args.push(if config.kvm_enabled() {
+        "--kvm".into()
+    } else {
+        "--no-kvm".into()
     });
     args.push(if config.docker_enabled() {
         "--docker".into()
@@ -1194,6 +1488,47 @@ fn landlock_wrapper_args(
         args.push(port.to_string());
     }
 
+    // Filtered egress: the wrapper's inner config must see the
+    // allowlist so its network_mode() resolves Filtered -- the inner
+    // Landlock V4 net ruleset keys the bridge-port ConnectTcp rule off
+    // it, and the wrapper spawns the bridge on that port.
+    for host in &config.allow_hosts {
+        args.push("--allow-host".into());
+        args.push(host.clone());
+    }
+    for host in config.allow_private_hosts() {
+        args.push("--allow-private-host".into());
+        args.push(host.clone());
+    }
+    if config.network_mode() == crate::config::NetworkMode::Filtered {
+        args.push("--proxy-bridge-port".into());
+        args.push(crate::proxy::BRIDGE_PORT.to_string());
+    }
+    // Port forwards: the inner config must see them too -- the wrapper
+    // spawns one in-sandbox bridge per port, and lockdown's Landlock V4
+    // net ruleset adds each to its ConnectTcp allow set.
+    for port in config.forward_ports() {
+        args.push("--forward-port".into());
+        args.push(port.to_string());
+    }
+    // Published ports likewise: one reverse bridge per port, and lockdown's
+    // ruleset lets the jailed service bind each one.
+    for port in config.publish_ports() {
+        args.push("--publish-port".into());
+        args.push(port.to_string());
+    }
+    // Teardown report: the descriptor number the supervisor
+    // makes inheritable right before the spawn. Internal, so it always
+    // follows --landlock-exec, which the wrapper's parser requires first.
+    if let Some(fd) = teardown_report_fd {
+        args.push("--teardown-report-fd".into());
+        args.push(fd);
+    }
+    for &fd in ecryptfs_lower_fds {
+        args.push("--landlock-ecryptfs-lower-fd".into());
+        args.push(fd.to_string());
+    }
+
     if config.browser_profile().is_none() {
         args.extend_from_slice(map_args);
     }
@@ -1218,31 +1553,46 @@ fn landlock_wrapper_args(
     args
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build(
     guard: &SandboxGuard,
     config: &Config,
     project_dir: &Path,
     verbose: bool,
+    legacy_mask_mountable: bool,
+    proxy_socket: Option<&Path>,
+    bridge_sockets: &super::BridgeSockets,
+    teardown_report_fd: Option<std::os::fd::RawFd>,
+    ecryptfs_lower_fds: &mut Vec<std::os::fd::OwnedFd>,
 ) -> Result<Command, String> {
     let sources = MountSources::from_guard(guard);
-    let mount_set =
-        discover_mounts_full(config, project_dir, &sources, verbose)?;
-    let map_args = mounted_map_args(
-        mount_set.extra.iter().chain(mount_set.extra_inside.iter()),
-    );
+    let mount_set = discover_mounts_full(
+        config,
+        project_dir,
+        &sources,
+        verbose,
+        legacy_mask_mountable,
+    )?;
+    let map_args = mounted_map_args(mount_set.landlock_map_mounts());
     let lockdown = config.lockdown_enabled();
     let bwrap = bwrap_binary_path()?;
     let launch = super::build_launch_command(config);
 
     // Landlock wrapper: bind-mount ai-jail into /tmp inside the
     // sandbox so it can apply Landlock after bwrap namespace setup.
-    let wrapper = resolve_landlock_wrapper(config)?;
+    let wrapper =
+        resolve_landlock_wrapper(config, teardown_report_fd.is_some())?;
 
-    let mut cmd = Command::new(bwrap);
+    // #147: bwrap OPTIONS (which include every `--setenv NAME VALUE` pair,
+    // and therefore all `--env`/`--env-from-file` values) go into a memfd
+    // handed to bwrap via `--args FD`, so they never land on bwrap's argv
+    // where same-user processes could read them from /proc/<pid>/cmdline.
+    // bwrap's `--args` is options-only: the `--` separator and the command
+    // must stay on the real argv, which they do below. Secrets are options,
+    // so this split keeps them off argv; the command itself is not secret.
+    let mut opt_args: Vec<String> = Vec::new();
 
-    for arg in mount_set.all_mount_args() {
-        cmd.arg(arg);
-    }
+    opt_args.extend(mount_set.all_mount_args());
 
     // Self binary mount for Landlock wrapper (after all other
     // mounts so /tmp tmpfs already exists)
@@ -1251,52 +1601,448 @@ pub fn build(
             src: wrapper_path.clone(),
             dest: PathBuf::from(LANDLOCK_WRAPPER_DEST),
         };
-        for arg in m.to_args() {
-            cmd.arg(arg);
-        }
+        opt_args.extend(m.to_args());
     }
 
-    for arg in mount_set.isolation_args(
+    opt_args.extend(proxy_socket_mount_args(config, proxy_socket)?);
+    opt_args.extend(bridge_socket_mount_args(config, bridge_sockets)?);
+
+    opt_args.extend(mount_set.isolation_args(
         project_dir,
         lockdown,
         config.network_enabled(),
         config.inherit_env_enabled(),
         config.env_pass(),
-    ) {
-        cmd.arg(arg);
-    }
+    ));
 
     // Propagate quiet mode into the sandbox so the inner
     // landlock-exec process suppresses its output too.
     if crate::output::is_quiet() {
-        cmd.arg("--setenv").arg("AI_JAIL_QUIET").arg("1");
+        opt_args.push("--setenv".into());
+        opt_args.push("AI_JAIL_QUIET".into());
+        opt_args.push("1".into());
     }
 
-    cmd.arg("--");
+    let mut cmd = Command::new(bwrap);
+    // Environment filtering must cover the long-lived bwrap supervisor as
+    // well as its child. All intended child values are encoded in opt_args.
+    cmd.env_clear();
+    let args_fd = write_bwrap_args_fd(&opt_args)?;
+    cmd.arg("--args").arg(args_fd.to_string());
 
+    ecryptfs_lower_fds.clear();
+    if wrapper.is_some() && config.landlock_enabled() {
+        *ecryptfs_lower_fds =
+            collect_ecryptfs_lower_fds(&mount_set, project_dir);
+    }
+    let ecryptfs_raw_fds: Vec<std::os::fd::RawFd> = ecryptfs_lower_fds
+        .iter()
+        .map(std::os::fd::AsRawFd::as_raw_fd)
+        .collect();
+
+    // The separator and command stay on the real argv (bwrap --args does not
+    // accept the command from the fd).
+    cmd.arg("--");
     if wrapper.is_some() {
-        for arg in landlock_wrapper_args(config, &map_args, verbose) {
+        for arg in landlock_wrapper_args_with_ecryptfs(
+            config,
+            &map_args,
+            verbose,
+            teardown_report_fd.map(|fd| fd.to_string()),
+            &ecryptfs_raw_fds,
+        ) {
             cmd.arg(arg);
         }
     }
-
     cmd.arg(&launch.program);
     for arg in &launch.args {
         cmd.arg(arg);
     }
 
+    // The memfd shares its single open-file description (and read offset)
+    // with this parent across the fork, so just before exec reopen it via
+    // /proc to give bwrap an independent description positioned at the start.
+    // Registering pre_exec also forces std onto the fork+exec path, since
+    // posix_spawn does not reliably pass a non-stdio fd through. (#147)
+    let proc_path = std::ffi::CString::new(format!("/proc/self/fd/{args_fd}"))
+        .map_err(|e| format!("building bwrap args fd path: {e}"))?;
+    // SAFETY: the closure calls only async-signal-safe libc functions.
+    unsafe {
+        cmd.pre_exec(move || {
+            let fresh = nix::libc::open(
+                proc_path.as_ptr(),
+                nix::libc::O_RDONLY | nix::libc::O_CLOEXEC,
+            );
+            if fresh < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // dup2 onto args_fd gives bwrap the fresh description at offset 0
+            // and clears CLOEXEC on the target so it survives exec.
+            if nix::libc::dup2(fresh, args_fd) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if fresh != args_fd {
+                nix::libc::close(fresh);
+            }
+            Ok(())
+        });
+    }
+
     Ok(cmd)
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EcryptfsMount {
+    mount_point: PathBuf,
+    lower_root: PathBuf,
+    fnek_enabled: bool,
+}
+
+fn unescape_mountinfo_field(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let d1 = bytes[i + 1];
+            let d2 = bytes[i + 2];
+            let d3 = bytes[i + 3];
+            if (b'0'..=b'7').contains(&d1)
+                && (b'0'..=b'7').contains(&d2)
+                && (b'0'..=b'7').contains(&d3)
+            {
+                let val = ((d1 - b'0') << 6) | ((d2 - b'0') << 3) | (d3 - b'0');
+                out.push(val);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_ecryptfs_mounts(mountinfo: &str) -> Vec<EcryptfsMount> {
+    let mut mounts = Vec::new();
+    for line in mountinfo.lines() {
+        let Some((pre, post)) = line.split_once(" - ") else {
+            continue;
+        };
+        let pre_fields: Vec<&str> = pre.split(' ').collect();
+        if pre_fields.len() < 5 {
+            continue;
+        }
+        let mut post_fields = post.split(' ');
+        let Some(fs_type) = post_fields.next() else {
+            continue;
+        };
+        if fs_type != "ecryptfs" {
+            continue;
+        }
+        let Some(source) = post_fields.next() else {
+            continue;
+        };
+        let super_opts = post_fields.next().unwrap_or("");
+        let mount_point =
+            PathBuf::from(unescape_mountinfo_field(pre_fields[4]));
+        let lower_root = PathBuf::from(unescape_mountinfo_field(source));
+        if !mount_point.is_absolute() || !lower_root.is_absolute() {
+            continue;
+        }
+        let fnek_enabled = super_opts
+            .split(',')
+            .any(|opt| opt.starts_with("ecryptfs_fnek_sig="));
+        mounts.push(EcryptfsMount {
+            mount_point,
+            lower_root,
+            fnek_enabled,
+        });
+    }
+    // Longest mount point first so nested mounts match most specifically.
+    mounts.sort_by(|a, b| {
+        b.mount_point
+            .as_os_str()
+            .len()
+            .cmp(&a.mount_point.as_os_str().len())
+    });
+    mounts
+}
+
+fn open_ecryptfs_lower_dir(
+    mount: &EcryptfsMount,
+    upper_dir: &Path,
+) -> Option<std::os::fd::OwnedFd> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+
+    let rel = upper_dir.strip_prefix(&mount.mount_point).ok()?;
+    let root_c = CString::new(mount.lower_root.as_os_str().as_bytes()).ok()?;
+    let flags = nix::libc::O_PATH
+        | nix::libc::O_DIRECTORY
+        | nix::libc::O_NOFOLLOW
+        | nix::libc::O_CLOEXEC;
+    // SAFETY: `root_c` is NUL-terminated; returns a fresh fd or -1.
+    let raw_root = unsafe { nix::libc::open(root_c.as_ptr(), flags) };
+    if raw_root < 0 {
+        return None;
+    }
+    // SAFETY: `raw_root` is a newly opened owned fd.
+    let mut cur = unsafe { OwnedFd::from_raw_fd(raw_root) };
+
+    if mount.fnek_enabled {
+        // With filename encryption, lower directory names are encrypted
+        // (ECRYPTFS_FNEK_ENCRYPTED.*), so plaintext relative components do not
+        // exist under `lower_root`. Grant ReadDir only on `lower_root`; the
+        // lower tree stays unmounted inside the sandbox and the fd is closed
+        // before exec.
+        return Some(cur);
+    }
+
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            return None;
+        };
+        let seg_c = CString::new(seg.as_bytes()).ok()?;
+        // SAFETY: `cur` is a valid directory fd, `seg_c` is NUL-terminated,
+        // and O_NOFOLLOW prevents symlink traversal outside `lower_root`.
+        let next = unsafe {
+            nix::libc::openat(cur.as_raw_fd(), seg_c.as_ptr(), flags)
+        };
+        if next < 0 {
+            return None;
+        }
+        // SAFETY: `next` is a newly opened owned fd.
+        cur = unsafe { OwnedFd::from_raw_fd(next) };
+    }
+    Some(cur)
+}
+
+fn fd_dev_ino(fd: std::os::fd::RawFd) -> Option<(u64, u64)> {
+    let mut st = std::mem::MaybeUninit::<nix::libc::stat>::zeroed();
+    // SAFETY: `fd` is a valid open descriptor and `st` is writable.
+    if unsafe { nix::libc::fstat(fd, st.as_mut_ptr()) } < 0 {
+        return None;
+    }
+    // SAFETY: `fstat` succeeded.
+    let st = unsafe { st.assume_init() };
+    Some((st.st_dev, st.st_ino))
+}
+
+fn collect_ecryptfs_lower_fds(
+    mount_set: &MountSet,
+    project_dir: &Path,
+) -> Vec<std::os::fd::OwnedFd> {
+    use std::collections::HashSet;
+    use std::os::fd::AsRawFd;
+
+    let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return Vec::new();
+    };
+    let mounts = parse_ecryptfs_mounts(&mountinfo);
+    if mounts.is_empty() {
+        return Vec::new();
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    candidates.push(project_dir.to_path_buf());
+    for group in [
+        &mount_set.home_dotfiles,
+        &mount_set.devin_state,
+        &mount_set.local_overrides,
+        &mount_set.command_binary,
+        &mount_set.git_worktree,
+        &mount_set.ssh_agent,
+        &mount_set.pictures,
+        &mount_set.browser_state,
+        &mount_set.extra,
+        &mount_set.overlay,
+        &mount_set.project,
+        &mount_set.devin_state_inside,
+        &mount_set.extra_inside,
+        &mount_set.overlay_inside,
+    ] {
+        for m in group {
+            match m {
+                Mount::RoBind { src, .. } | Mount::Bind { src, .. } => {
+                    candidates.push(src.clone());
+                }
+                Mount::Overlay {
+                    lower, upper, work, ..
+                } => {
+                    candidates.push(lower.clone());
+                    candidates.push(upper.clone());
+                    candidates.push(work.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
+    let mut fds = Vec::new();
+    for path in candidates {
+        let Ok(canon) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        if !canon.is_dir() {
+            continue;
+        }
+        let Some(ecryptfs) =
+            mounts.iter().find(|m| canon.starts_with(&m.mount_point))
+        else {
+            continue;
+        };
+        if let Some(fd) = open_ecryptfs_lower_dir(ecryptfs, &canon)
+            && let Some(key) = fd_dev_ino(fd.as_raw_fd())
+            && seen_inodes.insert(key)
+        {
+            fds.push(fd);
+        }
+    }
+    fds
+}
+
+/// Serialize bwrap arguments as a NUL-separated blob for `bwrap --args FD`.
+fn bwrap_args_blob(args: &[String]) -> Vec<u8> {
+    let mut blob = Vec::new();
+    for arg in args {
+        blob.extend_from_slice(arg.as_bytes());
+        blob.push(0);
+    }
+    blob
+}
+
+/// Write the bwrap arguments into an anonymous in-memory file and return a
+/// raw fd positioned at the start, for `bwrap --args <fd>`. The owning handle
+/// is deliberately leaked so the fd stays open (and fork-inheritable) until
+/// this short-lived process exits; the build() pre_exec hook reopens it per
+/// child. This keeps `--setenv` values off bwrap's argv (#147).
+fn write_bwrap_args_fd(args: &[String]) -> Result<std::os::fd::RawFd, String> {
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::fd::FromRawFd;
+
+    let name = c"ai-jail-bwrap-args";
+    // SAFETY: `name` is a valid NUL-terminated C string; memfd_create
+    // returns a fresh owned fd or -1 with errno set.
+    let raw = unsafe { nix::libc::memfd_create(name.as_ptr(), 0) };
+    if raw < 0 {
+        return Err(format!(
+            "memfd_create for bwrap args failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `raw` is a fresh fd owned solely by this File.
+    let mut file = unsafe { std::fs::File::from_raw_fd(raw) };
+    file.write_all(&bwrap_args_blob(args))
+        .map_err(|e| format!("writing bwrap args to memfd: {e}"))?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("rewinding bwrap args memfd: {e}"))?;
+    // Keep the fd open (and fork-inheritable) so the pre_exec hook can reopen
+    // it via /proc; reclaimed when this short-lived process exits.
+    std::mem::forget(file);
+    Ok(raw)
+}
+
+/// Filtered egress: bind the outer proxy's Unix socket into the sandbox
+/// at the fixed internal path. Only the socket file is mounted -- the
+/// temp dir it lives in stays hidden. Emitted after all other mounts so
+/// the /tmp tmpfs already exists (the same constraint as the Landlock
+/// wrapper binary mount above). Writable bind: the bridge connect()s to
+/// it, and Unix socket connect does not cross network namespaces.
+fn proxy_socket_mount_args(
+    config: &Config,
+    proxy_socket: Option<&Path>,
+) -> Result<Vec<String>, String> {
+    let filtered =
+        config.network_mode() == crate::config::NetworkMode::Filtered;
+    match (filtered, proxy_socket) {
+        (true, Some(sock)) => Ok(Mount::Bind {
+            src: sock.to_path_buf(),
+            dest: PathBuf::from(crate::proxy::IN_SANDBOX_SOCK_PATH),
+        }
+        .to_args()),
+        // Filtered egress without the outer proxy would silently mean
+        // "no egress at all" -- refuse to build the sandbox instead.
+        (true, None) => {
+            Err("filtered egress requires the outer proxy's Unix socket".into())
+        }
+        (false, _) => Ok(vec![]),
+    }
+}
+
+/// Port forwards and publishes: bind each host-side bridge socket into
+/// the sandbox at its fixed per-port path. Same placement and reasoning
+/// as the proxy socket above. Fails closed when a configured port has no
+/// socket -- its bridge would otherwise lead nowhere.
+fn bridge_socket_mount_args(
+    config: &Config,
+    sockets: &super::BridgeSockets,
+) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    for (ports, sockets, flag, in_sandbox_path) in [
+        (
+            config.forward_ports(),
+            &sockets.forward,
+            "--forward-port",
+            crate::proxy::forward_in_sandbox_path as fn(u16) -> PathBuf,
+        ),
+        (
+            config.publish_ports(),
+            &sockets.publish,
+            "--publish-port",
+            crate::proxy::publish_in_sandbox_path,
+        ),
+    ] {
+        for &port in ports {
+            let Some((_, sock)) = sockets.iter().find(|(p, _)| *p == port)
+            else {
+                return Err(format!(
+                    "{flag} {port} requires its host-side Unix socket"
+                ));
+            };
+            args.extend(
+                Mount::Bind {
+                    src: sock.clone(),
+                    dest: in_sandbox_path(port),
+                }
+                .to_args(),
+            );
+        }
+    }
+    Ok(args)
+}
+
+/// Stands in for the teardown report descriptor in a dry run, which
+/// opens no pipe: the real launch picks the number at spawn.
+const TEARDOWN_FD_PLACEHOLDER: &str = "<fd>";
 
 pub fn dry_run(
     guard: &SandboxGuard,
     config: &Config,
     project_dir: &Path,
     verbose: bool,
+    proxy_socket: Option<&Path>,
+    bridge_sockets: &super::BridgeSockets,
+    teardown_report: bool,
 ) -> Result<String, String> {
-    let sources = MountSources::from_guard(guard);
-    let args = build_dry_run_args_full(config, project_dir, &sources, verbose)?;
-    Ok(format_dry_run_args(&args))
+    let sources = MountSources {
+        create_dirs: false,
+        ..MountSources::from_guard(guard)
+    };
+    let args = build_dry_run_args_forwarded(
+        config,
+        project_dir,
+        &sources,
+        verbose,
+        proxy_socket,
+        bridge_sockets,
+        teardown_report,
+    )?;
+    let secret_names = crate::config::env_pass_names(&config.env_pass);
+    Ok(format_dry_run_args_redacting(&args, &secret_names))
 }
 
 #[cfg(test)]
@@ -1309,20 +2055,40 @@ fn build_dry_run_args(
     verbose: bool,
 ) -> Result<Vec<String>, String> {
     let sources = MountSources::legacy(hosts_mount, resolv_mount, empty_path);
-    build_dry_run_args_full(config, project_dir, &sources, verbose)
+    build_dry_run_args_full(config, project_dir, &sources, verbose, None)
 }
 
+#[cfg(test)]
 fn build_dry_run_args_full(
     config: &Config,
     project_dir: &Path,
     sources: &MountSources<'_>,
     verbose: bool,
+    proxy_socket: Option<&Path>,
+) -> Result<Vec<String>, String> {
+    build_dry_run_args_forwarded(
+        config,
+        project_dir,
+        sources,
+        verbose,
+        proxy_socket,
+        &super::BridgeSockets::default(),
+        false,
+    )
+}
+
+fn build_dry_run_args_forwarded(
+    config: &Config,
+    project_dir: &Path,
+    sources: &MountSources<'_>,
+    verbose: bool,
+    proxy_socket: Option<&Path>,
+    bridge_sockets: &super::BridgeSockets,
+    teardown_report: bool,
 ) -> Result<Vec<String>, String> {
     let mount_set =
-        discover_mounts_full(config, project_dir, sources, verbose)?;
-    let map_args = mounted_map_args(
-        mount_set.extra.iter().chain(mount_set.extra_inside.iter()),
-    );
+        discover_mounts_full(config, project_dir, sources, verbose, true)?;
+    let map_args = mounted_map_args(mount_set.landlock_map_mounts());
     let lockdown = config.lockdown_enabled();
     let launch = super::build_launch_command(config);
     let mut args: Vec<String> =
@@ -1330,8 +2096,10 @@ fn build_dry_run_args_full(
 
     args.extend(mount_set.all_mount_args());
 
-    // Self binary mount for Landlock wrapper
-    let wrapper = resolve_landlock_wrapper(config)?;
+    // Self binary mount for Landlock wrapper. A dry run opens no teardown
+    // report pipe: it shows the wrapper the launch would run, with a
+    // placeholder where the launch puts the descriptor number.
+    let wrapper = resolve_landlock_wrapper(config, teardown_report)?;
     if let Some(ref self_bin) = wrapper {
         let m = Mount::FileRoBind {
             src: self_bin.clone(),
@@ -1339,6 +2107,9 @@ fn build_dry_run_args_full(
         };
         args.extend(m.to_args());
     }
+
+    args.extend(proxy_socket_mount_args(config, proxy_socket)?);
+    args.extend(bridge_socket_mount_args(config, bridge_sockets)?);
 
     args.extend(mount_set.isolation_args(
         project_dir,
@@ -1351,7 +2122,12 @@ fn build_dry_run_args_full(
     args.push("--".into());
 
     if wrapper.is_some() {
-        args.extend(landlock_wrapper_args(config, &map_args, verbose));
+        args.extend(landlock_wrapper_args(
+            config,
+            &map_args,
+            verbose,
+            teardown_report.then(|| TEARDOWN_FD_PLACEHOLDER.to_string()),
+        ));
     }
 
     args.push(launch.program);
@@ -1360,7 +2136,16 @@ fn build_dry_run_args_full(
     Ok(args)
 }
 
-fn format_dry_run_args(args: &[String]) -> String {
+/// Render a launch command for `--dry-run`.
+///
+/// Values of variables the user supplied through `env_pass` (config,
+/// `--env`, `--env-from-file`) are masked: passing a secret into the
+/// sandbox must not print it into scrollback or CI logs. Names stay, and
+/// values the sandbox derives itself (allowlist, proxy, mise) are shown.
+fn format_dry_run_args_redacting(
+    args: &[String],
+    secret_names: &[String],
+) -> String {
     if args.is_empty() {
         return String::new();
     }
@@ -1383,6 +2168,26 @@ fn format_dry_run_args(args: &[String]) -> String {
             }
             out.push('\n');
             break;
+        }
+
+        // `--setenv NAME VALUE`: keep the name, mask a user-supplied value.
+        if arg == "--setenv" && i + 2 < args.len() {
+            out.push_str("  --setenv ");
+            out.push_str(&super::quote_shell_arg(&args[i + 1]));
+            out.push(' ');
+            // Phantom placeholders are not secrets and stay readable; they
+            // show that substitution is in effect.
+            let is_placeholder = args[i + 2].starts_with("AIJAIL-PHANTOM-");
+            if secret_names.iter().any(|name| name == &args[i + 1])
+                && !is_placeholder
+            {
+                out.push_str("<redacted>");
+            } else {
+                out.push_str(&super::quote_shell_arg(&args[i + 2]));
+            }
+            out.push_str(" \\\n");
+            i += 3;
+            continue;
         }
 
         if arg.starts_with("--") {
@@ -1421,20 +2226,29 @@ fn discover_mounts_full(
     project_dir: &Path,
     sources: &MountSources<'_>,
     verbose: bool,
+    legacy_mask_mountable: bool,
 ) -> Result<MountSet, String> {
+    #[cfg(not(test))]
+    crate::config_store::validate_project_dir(
+        &super::canonicalize_existing_prefix(project_dir),
+    )?;
     let lockdown = config.lockdown_enabled();
     let browser_profile = config.browser_profile();
     let browser_mode = browser_profile.is_some();
     let private_home =
         lockdown || browser_mode || config.private_home_enabled();
     let enable_gpu = !lockdown && config.gpu_enabled();
+    let enable_kvm = !lockdown && config.kvm_enabled();
     let enable_docker = !lockdown && config.docker_enabled();
     let enable_tailscale = !lockdown && config.tailscale_enabled();
     let enable_display = !lockdown && config.display_enabled();
+    let enable_x11 = !lockdown && config.x11_enabled();
     let exempt = super::dotdir_exemptions(config);
 
-    let (display_mounts, display_env) = if enable_display {
-        discover_display(config, verbose)
+    let (display_mounts, display_env) =
+        discover_display(enable_display, enable_x11, verbose);
+    let (audio_mounts, audio_env) = if !lockdown && config.audio_enabled() {
+        discover_audio(verbose)
     } else {
         (vec![], vec![])
     };
@@ -1449,8 +2263,44 @@ fn discover_mounts_full(
     let (ssh_agent_mount, ssh_env) =
         discover_ssh(config, lockdown, browser_mode, private_home, verbose);
     let claude_env = discover_claude_env(config);
-    let mask_mounts =
-        discover_mask_mounts(config, project_dir, sources.empty_path, verbose);
+    // Filtered egress forces the proxy env onto the child. The values
+    // name the in-sandbox bridge's fixed loopback port; the proxy's own
+    // outer TCP port is unreachable from inside the netns. Under
+    // lockdown the env_pass path never runs, so phantom-secret
+    // placeholders would not reach the child at all -- force the bound
+    // KEY=placeholder entries here too (harmless: placeholders are not
+    // credentials).
+    let proxy_env = if config.network_mode()
+        == crate::config::NetworkMode::Filtered
+    {
+        let mut vars = crate::proxy::env_vars(
+            crate::proxy::BRIDGE_PORT,
+            config.forward_ports(),
+            true,
+        );
+        if lockdown {
+            for key in config.secret_hosts.keys() {
+                if let Some(value) = config.env_pass.iter().find_map(|entry| {
+                    entry
+                        .split_once('=')
+                        .filter(|(name, _)| *name == key)
+                        .map(|(_, value)| value.to_string())
+                }) {
+                    vars.push((key.clone(), value));
+                }
+            }
+        }
+        vars
+    } else {
+        vec![]
+    };
+    let mask_mounts = discover_mask_mounts(
+        config,
+        project_dir,
+        sources.empty_path,
+        verbose,
+        legacy_mask_mountable,
+    );
     let deny_mounts = discover_deny_mounts(
         config,
         project_dir,
@@ -1460,14 +2310,27 @@ fn discover_mounts_full(
     );
     let pictures_mount =
         discover_pictures_mount(config, lockdown, browser_mode);
-    let browser_state_mount =
-        discover_browser_state_mount(config, browser_profile, verbose);
+    let browser_state_mount = discover_browser_state_mount(
+        config,
+        browser_profile,
+        sources.create_dirs,
+        verbose,
+    );
     let home_dotfiles = discover_home_dotfiles_full(
         config,
         private_home,
         &exempt,
         lockdown,
         verbose,
+    );
+    let (devin_state, devin_state_inside) = split_by_project(
+        discover_devin_state_mounts(
+            config,
+            &home_dotfiles,
+            project_dir,
+            verbose,
+        ),
+        project_dir,
     );
     // Overlay maps are opt-in and only meaningful when the sandbox
     // can write: disabled under lockdown (read-only) and browser mode.
@@ -1480,20 +2343,41 @@ fn discover_mounts_full(
         }
         (vec![], vec![])
     } else {
-        overlay_mounts(&config.overlay_maps, project_dir, verbose)?
+        overlay_mounts(
+            &config.overlay_maps,
+            project_dir,
+            sources.create_dirs,
+            verbose,
+        )?
+    };
+    // Lockdown clears the environment to paths already supplied by the
+    // sandbox, so it intentionally skips host command exemptions.
+    let command_binary = if !lockdown {
+        discover_command_binary(
+            config,
+            config.private_home_enabled(),
+            &[&home_dotfiles, &devin_state],
+            verbose,
+        )
+    } else {
+        vec![]
     };
     let (extra_outside, extra_inside) = if lockdown || browser_mode {
         (vec![], vec![])
     } else {
-        split_by_project(
-            extra_mounts(&config.rw_maps, &config.ro_maps),
-            project_dir,
-        )
+        let mut extra = extra_mounts(&config.rw_maps, &config.ro_maps);
+        extra.extend(mise_wrappers_lock_mount(&extra, sources.create_dirs));
+        split_by_project(extra, project_dir)
     };
     let (overlay_outside, overlay_inside) =
         split_by_project(overlay_mounts_v, project_dir);
 
-    Ok(MountSet {
+    let (docker_mounts, docker_env) = if enable_docker {
+        discover_docker()
+    } else {
+        (vec![], vec![])
+    };
+    let mounts = MountSet {
         base: discover_base(
             sources.hosts_mount,
             sources.resolv_mount,
@@ -1512,6 +2396,8 @@ fn discover_mounts_full(
             masks
         },
         home_dotfiles,
+        devin_env: super::devin_child_env(config),
+        devin_state,
         config_hide: if private_home {
             vec![]
         } else {
@@ -1527,28 +2413,20 @@ fn discover_mounts_full(
         } else {
             discover_local_overrides()
         },
-        // Lockdown clears the environment to paths already supplied by the
-        // sandbox, so it intentionally skips host command exemptions.
-        command_binary: if !lockdown {
-            discover_command_binary(
-                config,
-                config.private_home_enabled(),
-                verbose,
-            )
-        } else {
-            vec![]
-        },
+        command_binary,
         git_worktree: git_worktree_mounts(config, project_dir, verbose),
         gpu: if enable_gpu {
             discover_gpu(verbose)
         } else {
             vec![]
         },
-        docker: if enable_docker {
-            discover_docker()
+        kvm: if enable_kvm {
+            discover_kvm(verbose)
         } else {
             vec![]
         },
+        docker: docker_mounts,
+        docker_env,
         tailscale: if enable_tailscale {
             discover_tailscale()
         } else {
@@ -1561,22 +2439,40 @@ fn discover_mounts_full(
         },
         display: display_mounts,
         display_env,
+        audio: audio_mounts,
+        audio_env,
         systemd_user: systemd_mounts,
         systemd_env,
         ssh_agent: ssh_agent_mount,
         ssh_env,
         claude_env,
+        proxy_env,
         pictures: pictures_mount,
         browser_state: browser_state_mount,
         extra: extra_outside,
         overlay: overlay_outside,
         project: project_mount(project_dir, lockdown || browser_mode),
+        devin_state_inside,
         extra_inside,
         overlay_inside,
+        git_metadata_protect: discover_git_metadata_mounts(
+            config,
+            project_dir,
+            sources.empty_path,
+            sources.create_dirs,
+            lockdown,
+            browser_mode,
+            verbose,
+        ),
         mask: mask_mounts,
         deny: deny_mounts,
         overlay_hide: overlay_hide_v,
-    })
+    };
+    #[cfg(not(test))]
+    mounts.validate_trusted_store_exclusion(
+        config.linked_global_policy.as_deref(),
+    )?;
+    Ok(mounts)
 }
 
 /// Split mounts into (outside, inside) the project directory. A mount
@@ -1588,9 +2484,16 @@ fn split_by_project(
     mounts: Vec<Mount>,
     project_dir: &Path,
 ) -> (Vec<Mount>, Vec<Mount>) {
-    mounts
-        .into_iter()
-        .partition(|m| !m.dest().starts_with(project_dir))
+    // "Inside the project" means a *proper descendant* of the project dir, which
+    // (per #83) is emitted after the project bind so the project does not shadow
+    // it. A mount of the project dir *itself* is NOT inside: it must stay before
+    // the project bind so the project's own read-write bind wins over, say, a
+    // global read-only `--map` of the project path (issue #149) — otherwise the
+    // whole project becomes read-only.
+    mounts.into_iter().partition(|m| {
+        let dest = m.dest();
+        !(dest.starts_with(project_dir) && dest != project_dir)
+    })
 }
 
 /// SSH agent socket + ~/.ssh + tmpfs over /etc/ssh/ssh_config.d.
@@ -1655,8 +2558,18 @@ fn discover_mask_mounts(
     project_dir: &Path,
     empty_path: &Path,
     verbose: bool,
+    legacy_mask_mountable: bool,
 ) -> Vec<Mount> {
-    let expanded = super::effective_mask_patterns(config, project_dir);
+    let mut expanded = super::effective_mask_patterns(config, project_dir);
+    if !legacy_mask_mountable {
+        // `prepare` could not create the mountpoint, which only happens when
+        // the file is absent on a read-only filesystem. Keep the mask if the
+        // name nevertheless exists (including a dangling symlink or concurrent
+        // remount).
+        let legacy = project_dir.join(".ai-jail");
+        let legacy_exists = legacy.symlink_metadata().is_ok();
+        expanded.retain(|path| path != &legacy || legacy_exists);
+    }
     build_mask_mounts(&expanded, project_dir, empty_path, verbose)
 }
 
@@ -1679,6 +2592,199 @@ fn discover_deny_mounts(
         deny_dir_path,
         verbose,
     )
+}
+
+/// Opt-in write protection (`--protect-git-metadata`) for `.git/hooks`,
+/// `.git/config`, `config.worktree`, and `.gitmodules` inside the writable
+/// project (plus linked worktree metadata directories when `--worktree` is
+/// active). Applied after the project and worktree binds so the read-only
+/// submounts win, and before `--mask` / `--deny-path` so confidentiality
+/// overrides still take precedence.
+fn discover_git_metadata_mounts(
+    config: &Config,
+    project_dir: &Path,
+    empty_path: &Path,
+    create_dirs: bool,
+    lockdown: bool,
+    browser_mode: bool,
+    verbose: bool,
+) -> Vec<Mount> {
+    if lockdown || browser_mode || !config.protect_git_metadata_enabled() {
+        return Vec::new();
+    }
+    let mut mounts = Vec::new();
+    protect_git_dir_mounts(
+        &project_dir.join(".git"),
+        empty_path,
+        create_dirs,
+        verbose,
+        &mut mounts,
+    );
+    let gitmodules = project_dir.join(".gitmodules");
+    if let Ok(meta) = std::fs::symlink_metadata(&gitmodules) {
+        if verbose {
+            output::verbose(&format!(
+                "Protect git metadata: {} (ro)",
+                gitmodules.display()
+            ));
+        }
+        if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+            mounts.push(Mount::RoBind {
+                src: gitmodules.clone(),
+                dest: gitmodules,
+            });
+        } else if meta.file_type().is_file() && !meta.file_type().is_symlink() {
+            mounts.push(Mount::FileRoBind {
+                src: gitmodules.clone(),
+                dest: gitmodules,
+            });
+        } else {
+            mounts.push(Mount::FileRoBind {
+                src: empty_path.to_path_buf(),
+                dest: gitmodules,
+            });
+        }
+    }
+    if let Some(worktree) =
+        super::discover_git_worktree_paths(config, project_dir, false)
+    {
+        for dir in worktree.unique_paths() {
+            protect_git_dir_mounts(
+                &dir,
+                empty_path,
+                create_dirs,
+                verbose,
+                &mut mounts,
+            );
+        }
+    }
+    mounts
+}
+
+fn protect_git_dir_mounts(
+    git_dir: &Path,
+    empty_path: &Path,
+    create_dirs: bool,
+    verbose: bool,
+    mounts: &mut Vec<Mount>,
+) {
+    let Ok(git_meta) = std::fs::symlink_metadata(git_dir) else {
+        return;
+    };
+    if !git_meta.file_type().is_dir() || git_meta.file_type().is_symlink() {
+        return;
+    }
+
+    let hooks = git_dir.join("hooks");
+    match std::fs::symlink_metadata(&hooks) {
+        Ok(meta)
+            if meta.file_type().is_dir() && !meta.file_type().is_symlink() =>
+        {
+            if verbose {
+                output::verbose(&format!(
+                    "Protect git metadata: {} (ro dir)",
+                    hooks.display()
+                ));
+            }
+            mounts.push(Mount::RoBind {
+                src: hooks.clone(),
+                dest: hooks,
+            });
+        }
+        Ok(_) => {
+            mounts.push(Mount::FileRoBind {
+                src: empty_path.to_path_buf(),
+                dest: hooks,
+            });
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let ready = if create_dirs {
+                let _ = std::fs::create_dir(&hooks);
+                std::fs::symlink_metadata(&hooks).is_ok_and(|m| {
+                    m.file_type().is_dir() && !m.file_type().is_symlink()
+                })
+            } else {
+                true
+            };
+            if ready {
+                mounts.push(Mount::RoBind {
+                    src: hooks.clone(),
+                    dest: hooks,
+                });
+            }
+        }
+        Err(_) => {}
+    }
+
+    let cfg = git_dir.join("config");
+    match std::fs::symlink_metadata(&cfg) {
+        Ok(meta)
+            if meta.file_type().is_file() && !meta.file_type().is_symlink() =>
+        {
+            if verbose {
+                output::verbose(&format!(
+                    "Protect git metadata: {} (ro file)",
+                    cfg.display()
+                ));
+            }
+            mounts.push(Mount::FileRoBind {
+                src: cfg.clone(),
+                dest: cfg,
+            });
+        }
+        Ok(meta)
+            if meta.file_type().is_dir() && !meta.file_type().is_symlink() =>
+        {
+            mounts.push(Mount::RoBind {
+                src: cfg.clone(),
+                dest: cfg,
+            });
+        }
+        Ok(_) => {
+            mounts.push(Mount::FileRoBind {
+                src: empty_path.to_path_buf(),
+                dest: cfg,
+            });
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let ready = if create_dirs {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&cfg)
+                    .is_ok()
+            } else {
+                true
+            };
+            if ready {
+                mounts.push(Mount::FileRoBind {
+                    src: empty_path.to_path_buf(),
+                    dest: cfg,
+                });
+            }
+        }
+        Err(_) => {}
+    }
+
+    let worktree_cfg = git_dir.join("config.worktree");
+    if let Ok(meta) = std::fs::symlink_metadata(&worktree_cfg) {
+        if meta.file_type().is_file() && !meta.file_type().is_symlink() {
+            mounts.push(Mount::FileRoBind {
+                src: worktree_cfg.clone(),
+                dest: worktree_cfg,
+            });
+        } else if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+            mounts.push(Mount::RoBind {
+                src: worktree_cfg.clone(),
+                dest: worktree_cfg,
+            });
+        } else {
+            mounts.push(Mount::FileRoBind {
+                src: empty_path.to_path_buf(),
+                dest: worktree_cfg,
+            });
+        }
+    }
 }
 
 fn discover_pictures_mount(
@@ -1723,11 +2829,14 @@ fn discover_home_dotfiles_full(
     if private_home {
         let home = super::home_dir();
         if agent_state {
-            for relative in command_state_paths(config) {
-                if state_path_hidden(relative, &config.hide_dotdirs) {
+            for state in command_state_paths(config) {
+                if state_path_hidden(
+                    state.authority.relative,
+                    &config.hide_dotdirs,
+                ) {
                     continue;
                 }
-                let path = home.join(relative);
+                let path = state.path;
                 if safe_state_dir(&path) {
                     mounts.push(Mount::Bind {
                         src: path.clone(),
@@ -1745,41 +2854,77 @@ fn discover_home_dotfiles_full(
                 });
             }
         }
-        let claude_json = home.join(".claude.json");
-        if agent_state
-            && !state_path_hidden(".claude", &config.hide_dotdirs)
-            && crate::command::effective_name(&config.command) == Some("claude")
-            && safe_state_file(&claude_json)
-        {
-            mounts.push(Mount::Bind {
-                src: claude_json.clone(),
-                dest: claude_json,
-            });
+        if agent_state {
+            for state in command_state_files(config) {
+                if state_path_hidden(
+                    crate::authority_inventory::state_hide_scope(
+                        state.authority,
+                    ),
+                    &config.hide_dotdirs,
+                ) {
+                    continue;
+                }
+                let path = state.path;
+                if safe_state_file(&path) {
+                    mounts.push(Mount::Bind {
+                        src: path.clone(),
+                        dest: path,
+                    });
+                }
+            }
         }
     } else if agent_state {
         // Non-private-home passthrough still gates the command-state
         // extras that the generic dotdir enumeration never mounts
-        // (.kimi-code is in DOTDIR_DENY; .claude.json is a file).
-        if crate::command::effective_name(&config.command)
-            .is_some_and(|name| name.starts_with("kimi"))
-            && !state_path_hidden(".kimi-code", &config.hide_dotdirs)
-        {
-            let path = super::home_dir().join(".kimi-code");
-            if safe_state_dir(&path) {
+        // (kimi's state dirs are in DOTDIR_DENY; .claude.json is a file).
+        for name in config.effective_harnesses() {
+            for state in crate::authority_inventory::resolve_harness_state(
+                name,
+                crate::authority_inventory::LocationBasis::Home,
+                crate::authority_inventory::Platform::Linux,
+                &super::home_dir(),
+            )
+            .into_iter()
+            .filter(|entry| {
+                entry.authority.provider == "kimi"
+                    && matches!(
+                        entry.authority.exposure,
+                        crate::authority_inventory::ExposureMode::HarnessState {
+                            kind: crate::authority_inventory::StateKind::Directory,
+                            ..
+                        }
+                    )
+            })
+            {
+                if state_path_hidden(
+                    state.authority.relative,
+                    &config.hide_dotdirs,
+                ) {
+                    continue;
+                }
+                let path = state.path;
+                if safe_state_dir(&path) {
+                    mounts.push(Mount::Bind {
+                        src: path.clone(),
+                        dest: path,
+                    });
+                }
+            }
+        }
+        for state in command_state_files(config) {
+            if state_path_hidden(
+                crate::authority_inventory::state_hide_scope(state.authority),
+                &config.hide_dotdirs,
+            ) {
+                continue;
+            }
+            let path = state.path;
+            if safe_state_file(&path) {
                 mounts.push(Mount::Bind {
                     src: path.clone(),
                     dest: path,
                 });
             }
-        }
-        let claude_json = super::home_dir().join(".claude.json");
-        if !state_path_hidden(".claude", &config.hide_dotdirs)
-            && safe_state_file(&claude_json)
-        {
-            mounts.push(Mount::Bind {
-                src: claude_json.clone(),
-                dest: claude_json,
-            });
         }
     }
     if !private_home && config.docker_enabled() {
@@ -1806,22 +2951,152 @@ fn discover_home_dotfiles_full(
     mounts
 }
 
-fn command_state_paths(config: &Config) -> &'static [&'static str] {
-    match crate::command::effective_name(&config.command) {
-        Some("claude") => &[".claude"],
-        Some("codex") => &[".codex"],
-        Some("opencode") => &[".config/opencode", ".local/share/opencode"],
-        Some("crush") => &[".crush"],
-        Some(name) if name.starts_with("kimi") => &[".kimi-code"],
-        Some("gemini") => &[".gemini"],
-        Some("grok") => &[".grok"],
-        Some("jcode") => &[".jcode", ".config/jcode"],
-        Some("pi") => &[".pi", ".pi-lens"],
-        Some("aider") => &[".aider"],
-        Some("soulforge") => &[".soulforge"],
-        Some("omp") => &[".omp"],
-        _ => &[],
+/// Share existing state, pin the launcher ancestor, and protect its versions.
+/// Never create placeholders inside a writable host bind during discovery.
+fn discover_devin_state_mounts(
+    config: &Config,
+    home_mounts: &[Mount],
+    project_dir: &Path,
+    verbose: bool,
+) -> Vec<Mount> {
+    if !config.has_harness("devin")
+        || config.lockdown_enabled()
+        || config.browser_profile().is_some()
+    {
+        return Vec::new();
     }
+    let Some(installation) = super::devin_installation_dir(config) else {
+        return super::devin_state_paths(config)
+            .into_iter()
+            .filter(|path| safe_state_dir(path))
+            .map(|path| Mount::Bind {
+                src: path.clone(),
+                dest: path,
+            })
+            .collect();
+    };
+    let cli = installation.parent().expect("Devin cli path");
+    let data = cli.parent().expect("Devin data path");
+    let candidates = super::devin_candidate_paths(config);
+    let visible = |path: &Path| {
+        path.starts_with(project_dir)
+            || home_mounts.iter().any(|mount| {
+                matches!(mount, Mount::Bind { .. } | Mount::RoBind { .. })
+                    && path.starts_with(mount.dest())
+            })
+    };
+    let data_selected = candidates.iter().any(|path| path == data);
+    let share_data = config.agent_state_enabled() && data_selected;
+    let protect_visible = data_selected && visible(cli);
+    let installation_kind = super::devin_installation(data);
+    let safe_installation =
+        installation_kind == super::DevinInstallation::Managed;
+    let mut mounts = Vec::new();
+    if data_selected
+        && safe_state_dir(data)
+        && (share_data || visible(data))
+        && installation_kind == super::DevinInstallation::Invalid
+    {
+        output::warn(&format!(
+            "Devin: cli/_versions is missing, unreadable, or a symlink under {}; sharing data read-only",
+            data.display()
+        ));
+        mounts.push(Mount::RoBind {
+            src: data.into(),
+            dest: data.into(),
+        });
+    } else if share_data && safe_state_dir(data) {
+        mounts.push(Mount::Bind {
+            src: data.into(),
+            dest: data.into(),
+        });
+    }
+    if config.agent_state_enabled() {
+        for path in candidates.iter().filter(|path| path.as_path() != data) {
+            if safe_state_dir(path) {
+                mounts.push(Mount::Bind {
+                    src: path.clone(),
+                    dest: path.clone(),
+                });
+            }
+        }
+    }
+    if safe_state_dir(data)
+        && safe_installation
+        && (share_data || protect_visible)
+    {
+        // A mountpoint cannot be renamed. Keep CLI metadata writable when
+        // sharing state, without making an existing read-only home writable.
+        mounts.push(if share_data {
+            Mount::Bind {
+                src: cli.into(),
+                dest: cli.into(),
+            }
+        } else {
+            Mount::RoBind {
+                src: cli.into(),
+                dest: cli.into(),
+            }
+        });
+        mounts.push(Mount::RoBind {
+            src: installation.clone(),
+            dest: installation,
+        });
+    }
+    if verbose {
+        for mount in &mounts {
+            output::verbose(&format!(
+                "Devin: {} {}",
+                mount.dest().display(),
+                if matches!(mount, Mount::Bind { .. }) {
+                    "rw"
+                } else {
+                    "ro"
+                }
+            ));
+        }
+    }
+    mounts
+}
+
+fn command_state_paths(
+    config: &Config,
+) -> Vec<crate::authority_inventory::ResolvedStatePath> {
+    command_state_entries(
+        config,
+        crate::authority_inventory::StateKind::Directory,
+    )
+}
+
+fn command_state_files(
+    config: &Config,
+) -> Vec<crate::authority_inventory::ResolvedStatePath> {
+    command_state_entries(config, crate::authority_inventory::StateKind::File)
+}
+
+fn command_state_entries(
+    config: &Config,
+    wanted: crate::authority_inventory::StateKind,
+) -> Vec<crate::authority_inventory::ResolvedStatePath> {
+    config
+        .effective_harnesses()
+        .into_iter()
+        .flat_map(|harness| {
+            crate::authority_inventory::resolve_harness_state(
+                harness,
+                crate::authority_inventory::LocationBasis::Home,
+                crate::authority_inventory::Platform::Linux,
+                &super::home_dir(),
+            )
+        })
+        .filter_map(|entry| match entry.authority.exposure {
+            crate::authority_inventory::ExposureMode::HarnessState {
+                kind,
+                ..
+            } if kind == wanted => Some(entry),
+            _ => None,
+        })
+        .collect()
 }
 
 /// User hide_dotdirs override for command agent-state mounts: hiding
@@ -1829,7 +3104,7 @@ fn command_state_paths(config: &Config) -> &'static [&'static str] {
 /// capability opt-in. Unlike the generic dotdir rules, built-in
 /// DOTDIR_DENY does not apply here — these mounts exist precisely to
 /// expose the invoked agent's own state on an explicit opt-in
-/// (.kimi-code is in DOTDIR_DENY but is kimi's state dir).
+/// (.kimi is in DOTDIR_DENY but is kimi's state dir).
 fn state_path_hidden(relative: &str, hide_dotdirs: &[String]) -> bool {
     let top = relative.split('/').next().unwrap_or(relative);
     let normalized = top.strip_prefix('.').unwrap_or(top);
@@ -1856,6 +3131,7 @@ fn safe_state_file(path: &Path) -> bool {
 fn discover_browser_state_mount(
     config: &Config,
     profile: Option<crate::config::BrowserProfile>,
+    create_dir: bool,
     verbose: bool,
 ) -> Vec<Mount> {
     if profile != Some(crate::config::BrowserProfile::Soft) {
@@ -1864,7 +3140,9 @@ fn discover_browser_state_mount(
     let Some(path) = super::browser_state_dir(config) else {
         return vec![];
     };
-    if let Err(e) = std::fs::create_dir_all(&path) {
+    // --dry-run shows the bind a launch would make without creating the
+    // profile directory on the host.
+    if create_dir && let Err(e) = std::fs::create_dir_all(&path) {
         output::warn(&format!(
             "Browser profile: cannot create {}: {e}",
             path.display()
@@ -1897,7 +3175,9 @@ fn build_mask_mounts(
         } else {
             project_dir.join(p)
         };
-        if !super::path_exists(&target) {
+        let migrated_legacy_name = target == project_dir.join(".ai-jail")
+            && crate::config_store::project_has_external_policy(project_dir);
+        if !super::path_exists(&target) && !migrated_legacy_name {
             // A skipped mask is a dropped confidentiality control, so it
             // must stay visible even under --exec quiet.
             output::security_warn(&format!(
@@ -2231,6 +3511,7 @@ fn discover_subdir_hide(parent: &str, deny_list: &[&str]) -> Vec<Mount> {
 fn discover_command_binary(
     config: &Config,
     private_home: bool,
+    home_mounts: &[&[Mount]],
     verbose: bool,
 ) -> Vec<Mount> {
     let mut paths = if private_home {
@@ -2244,21 +3525,98 @@ fn discover_command_binary(
             paths.push(path);
         }
     }
-    paths
-        .into_iter()
-        .map(|path| {
+    // A path under an already-bound directory is redundant, and binding it
+    // can fail: after `~/.local/bin` is mounted, `~/.local/bin/claude` is a
+    // dangling symlink until its versions dir is mounted (#138).
+    let all = paths.clone();
+    paths.retain(|p| !all.iter().any(|a| a != p && p.starts_with(a)));
+    // Process each path in the symlink chain. Paths collected by
+    // command_paths_under_impl come in order: symlink hops within root,
+    // then the terminal directory's parent. Symlinks must preserve their
+    // target text so bun's app-root heuristic (dirname of invoked exe)
+    // can find package.json in adjacent directories.
+    let mut mounts = Vec::new();
+    for mut path in paths {
+        // Check if this path is a symlink on the host.
+        let is_symlink = path
+            .symlink_metadata()
+            .map(|m| m.is_symlink())
+            .unwrap_or(false);
+        // A path an earlier home mount exposes as the host's own directory
+        // is already visible, symlinks included. Binding over it again can
+        // fail: the codex standalone installer's `~/.codex/.../current` is
+        // an absolute symlink, and bwrap cannot create a mount point
+        // through it. Only a terminal directory whose real path leaves
+        // that mount still needs a bind, made at the real path.
+        if exposed_by_self_bind(home_mounts, &path) {
+            match path.canonicalize() {
+                Ok(real)
+                    if !is_symlink
+                        && !exposed_by_self_bind(home_mounts, &real) =>
+                {
+                    path = real;
+                }
+                _ => continue,
+            }
+        }
+        if is_symlink {
+            // Read the symlink target text verbatim. The target may be
+            // relative (e.g., "../share/prime-agent/bin/prime-agent")
+            // or absolute (/home/user/.local/share/prime-agent/bin/prime-agent).
+            // Both work inside the sandbox because the HOME tmpfs is mounted at
+            // the same destination.
+            match std::fs::read_link(&path) {
+                Ok(target) => {
+                    if verbose {
+                        output::verbose(&format!(
+                            "Command binary: {} -> {} (symlink)",
+                            path.display(),
+                            target.display()
+                        ));
+                    }
+                    mounts.push(Mount::Symlink {
+                        src: target.to_string_lossy().into_owned(),
+                        dest: path,
+                    });
+                }
+                Err(e) => {
+                    output::warn(&format!(
+                        "Command binary: cannot read symlink {}: {e}; \
+                         skipping.",
+                        path.display()
+                    ));
+                }
+            }
+        } else {
+            // Terminal directory: emit as read-only bind mount.
             if verbose {
                 output::verbose(&format!(
                     "Command binary: {} ro",
                     path.display()
                 ));
             }
-            Mount::RoBind {
+            mounts.push(Mount::RoBind {
                 src: path.clone(),
                 dest: path,
-            }
-        })
-        .collect()
+            });
+        }
+    }
+    mounts
+}
+
+/// Whether the most specific of `mounts` covering `path` binds the host
+/// directory onto itself, so `path` already appears as on the host.
+fn exposed_by_self_bind(mounts: &[&[Mount]], path: &Path) -> bool {
+    let covering = mounts
+        .iter()
+        .flat_map(|group| group.iter())
+        .filter(|m| path.starts_with(m.dest()))
+        .max_by_key(|m| m.dest().components().count());
+    matches!(
+        covering,
+        Some(Mount::Bind { src, dest } | Mount::RoBind { src, dest })
+            if src == dest
+    )
 }
 
 fn command_mount_path(path: &Path) -> PathBuf {
@@ -2361,14 +3719,80 @@ fn discover_gpu(verbose: bool) -> Vec<Mount> {
         });
     }
 
+    mounts.extend(discover_wsl_gpu_at(
+        Path::new(super::WSL_GPU_DEVICE),
+        verbose,
+    ));
     mounts
 }
 
-fn discover_docker() -> Vec<Mount> {
+fn discover_wsl_gpu_at(path: &Path, verbose: bool) -> Option<Mount> {
+    if !super::is_wsl_gpu_device(path) {
+        return None;
+    }
+    if verbose {
+        output::verbose(&format!("gpu: {}", path.display()));
+    }
+    Some(Mount::DevBind {
+        src: path.to_path_buf(),
+        dest: path.to_path_buf(),
+    })
+}
+
+/// `/dev/kvm` for hardware-accelerated virtualization (QEMU,
+/// Firecracker, the Android emulator). Opt-in via `--kvm`: the KVM
+/// ioctl interface is a large kernel attack surface. Disabled under
+/// `--lockdown`.
+fn discover_kvm(verbose: bool) -> Vec<Mount> {
+    discover_kvm_at(Path::new("/dev/kvm"), verbose)
+}
+
+/// Bind `kvm` only when it is a character device. `symlink_metadata`
+/// refuses a symlink instead of following it.
+fn discover_kvm_at(kvm: &Path, verbose: bool) -> Vec<Mount> {
+    match std::fs::symlink_metadata(kvm) {
+        Ok(meta) if meta.file_type().is_char_device() => {}
+        Ok(_) => {
+            output::warn(&format!(
+                "--kvm: {} is not a character device, skipping",
+                kvm.display()
+            ));
+            return vec![];
+        }
+        Err(_) => {
+            output::warn(&format!(
+                "--kvm: {} not found, skipping",
+                kvm.display()
+            ));
+            return vec![];
+        }
+    }
+    if verbose {
+        output::verbose(&format!("kvm: {}", kvm.display()));
+    }
+    vec![Mount::DevBind {
+        src: kvm.to_path_buf(),
+        dest: kvm.to_path_buf(),
+    }]
+}
+
+fn discover_docker() -> (Vec<Mount>, Vec<(String, String)>) {
     let Some(sock) = super::docker_socket() else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
-    discover_docker_paths(&sock, Path::new(WSL_DOCKER_DESKTOP_CLI_TOOLS))
+    let mounts =
+        discover_docker_paths(&sock, Path::new(WSL_DOCKER_DESKTOP_CLI_TOOLS));
+    if mounts.is_empty() {
+        return (mounts, Vec::new());
+    }
+    let endpoint = format!("unix://{}", sock.display());
+    (
+        mounts,
+        vec![
+            ("DOCKER_HOST".into(), endpoint.clone()),
+            ("CONTAINER_HOST".into(), endpoint),
+        ],
+    )
 }
 
 fn discover_docker_paths(sock: &Path, wsl_cli_tools: &Path) -> Vec<Mount> {
@@ -2420,30 +3844,29 @@ fn discover_shm(host_shared: bool) -> Vec<Mount> {
     }
 }
 
+/// Display passthrough. Wayland (`--display`) and X11 (`--x11`) are
+/// separate opt-ins: either can be enabled without the other.
 fn discover_display(
-    config: &Config,
+    display: bool,
+    x11: bool,
     verbose: bool,
 ) -> (Vec<Mount>, Vec<(String, String)>) {
     let mut mounts = Vec::new();
     let mut env = Vec::new();
 
-    let x11 = PathBuf::from("/tmp/.X11-unix");
-    if config.x11_enabled() && x11.is_dir() {
+    let x11_dir = PathBuf::from("/tmp/.X11-unix");
+    if x11 && x11_dir.is_dir() {
         mounts.push(Mount::Bind {
-            src: x11.clone(),
-            dest: x11,
+            src: x11_dir.clone(),
+            dest: x11_dir,
         });
     }
 
-    if config.x11_enabled()
-        && let Ok(display) = std::env::var("DISPLAY")
-    {
+    if x11 && let Ok(display) = std::env::var("DISPLAY") {
         env.push(("DISPLAY".into(), display));
     }
 
-    if config.x11_enabled()
-        && let Ok(xauth) = std::env::var("XAUTHORITY")
-    {
+    if x11 && let Ok(xauth) = std::env::var("XAUTHORITY") {
         let xauth_path = PathBuf::from(&xauth);
         if safe_xauthority(&xauth_path) {
             mounts.push(Mount::RoBind {
@@ -2458,10 +3881,12 @@ fn discover_display(
         }
     }
 
-    if let (Ok(xdg_dir), Ok(wayland)) = (
-        std::env::var("XDG_RUNTIME_DIR"),
-        std::env::var("WAYLAND_DISPLAY"),
-    ) {
+    if display
+        && let (Ok(xdg_dir), Ok(wayland)) = (
+            std::env::var("XDG_RUNTIME_DIR"),
+            std::env::var("WAYLAND_DISPLAY"),
+        )
+    {
         let xdg_path = PathBuf::from(&xdg_dir);
         if is_safe_xdg_runtime(&xdg_path) {
             if let Ok(runtime) = xdg_path.canonicalize()
@@ -2499,6 +3924,49 @@ fn discover_display(
     (mounts, env)
 }
 
+/// Host audio passthrough (`--audio`): bind the validated PipeWire /
+/// PulseAudio sockets inside `XDG_RUNTIME_DIR`, plus `/dev/snd` for
+/// pure-ALSA setups. Separate opt-in from `--display`: a headless audio
+/// workload should not need the display socket, and a displayed app
+/// should not get audio unless asked. Disabled under `--lockdown`.
+///
+/// `XDG_RUNTIME_DIR` is pushed into the child env only when at least
+/// one audio socket was actually bound; the value is the same one
+/// `audio_socket_paths` already validated.
+fn discover_audio(verbose: bool) -> (Vec<Mount>, Vec<(String, String)>) {
+    let mut mounts = Vec::new();
+    let mut env = Vec::new();
+
+    let sockets = audio_socket_paths();
+    if !sockets.is_empty()
+        && let Ok(xdg_dir) = std::env::var("XDG_RUNTIME_DIR")
+    {
+        env.push(("XDG_RUNTIME_DIR".into(), xdg_dir));
+    }
+    for socket in sockets {
+        if verbose {
+            output::verbose(&format!("audio: {}", socket.display()));
+        }
+        mounts.push(Mount::Bind {
+            src: socket.clone(),
+            dest: socket,
+        });
+    }
+
+    let snd = PathBuf::from("/dev/snd");
+    if snd.is_dir() {
+        if verbose {
+            output::verbose(&format!("audio: {}", snd.display()));
+        }
+        mounts.push(Mount::DevBind {
+            src: snd.clone(),
+            dest: snd,
+        });
+    }
+
+    (mounts, env)
+}
+
 pub(crate) fn is_safe_xdg_runtime(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
 
@@ -2519,6 +3987,45 @@ pub(crate) fn is_safe_xdg_runtime(path: &Path) -> bool {
         && metadata.is_dir()
         && metadata.uid() == uid
         && metadata.mode() & 0o077 <= 0o055
+}
+
+/// Validated audio server sockets (PipeWire/PulseAudio) inside the
+/// invoking user's runtime directory.
+///
+/// Shared by the bwrap `--audio` binds and the Landlock read-write
+/// grants so the two can never disagree about which sockets are
+/// exposed. Returns nothing unless `XDG_RUNTIME_DIR` passes the same
+/// validation the Wayland socket requires, and each entry must be a
+/// real socket owned by that tree — a symlink is skipped rather than
+/// followed out of the validated directory.
+pub(crate) fn audio_socket_paths() -> Vec<PathBuf> {
+    let Ok(xdg_dir) = std::env::var("XDG_RUNTIME_DIR") else {
+        return vec![];
+    };
+    let xdg_path = PathBuf::from(&xdg_dir);
+    if !is_safe_xdg_runtime(&xdg_path) {
+        return vec![];
+    }
+    let Ok(runtime) = xdg_path.canonicalize() else {
+        return vec![];
+    };
+    audio_sockets_in(&runtime)
+}
+
+/// The subset of [`AUDIO_SOCKET_SUBPATHS`] that exists as a real socket
+/// directly inside `runtime` (no symlinks — bwrap would follow those out
+/// of the validated tree).
+fn audio_sockets_in(runtime: &Path) -> Vec<PathBuf> {
+    AUDIO_SOCKET_SUBPATHS
+        .iter()
+        .map(|sub| runtime.join(sub))
+        .filter(|socket| {
+            socket
+                .symlink_metadata()
+                .map(|metadata| metadata.file_type().is_socket())
+                .unwrap_or(false)
+        })
+        .collect()
 }
 
 fn safe_xauthority(path: &Path) -> bool {
@@ -2694,6 +4201,23 @@ fn git_worktree_mounts(
     mounts
 }
 
+/// A writable, jail-owned file over mise's command-wrapper lock, when a
+/// read-only map in `extra` holds the lock's path (see
+/// [`super::mise_wrappers_lock`]).
+///
+/// This is not a user `--rw-map`, so it skips their rule that no read-write
+/// map may sit under a read-only one: that rule keeps a map from re-exposing
+/// read-only host data as writable, and this bind exposes no host data, only
+/// an empty file ai-jail owns. It follows the read-only map in `extra`, so it
+/// is emitted after it and wins, and Landlock grants write to that one file.
+fn mise_wrappers_lock_mount(extra: &[Mount], create: bool) -> Option<Mount> {
+    let (src, dest) = super::mise_wrappers_lock(create)?;
+    let under_read_only = extra.iter().any(|mount| {
+        matches!(mount, Mount::RoBind { dest: ro, .. } if dest.starts_with(ro))
+    });
+    under_read_only.then_some(Mount::Bind { src, dest })
+}
+
 fn extra_mounts(rw_maps: &[PathBuf], ro_maps: &[PathBuf]) -> Vec<Mount> {
     extra_mounts_with_check(rw_maps, ro_maps, super::path_exists)
 }
@@ -2765,7 +4289,45 @@ fn extra_mounts_with_check(
         }
     }
 
-    mounts
+    // bwrap applies mounts in order and the later mount wins, so a nested
+    // destination must be emitted AFTER its ancestor (#183). Stable sorting
+    // keeps insertion order for maps of the same destination.
+    mounts.sort_by_key(|mount| mount.dest().components().count());
+
+    // A same-path bind is redundant only if the effective earlier mount
+    // already exposes that host subtree with the same writability. Skipping
+    // it also avoids binding over an already-exposed symlink (#196).
+    // Consult the nearest retained destination, including equal destinations:
+    // an intervening alternate-source map may have replaced the subtree, so
+    // a more distant same-path ancestor alone does not cover the child.
+    let mut retained: Vec<Mount> = Vec::with_capacity(mounts.len());
+    for mount in mounts {
+        let redundant =
+            match &mount {
+                Mount::Bind { src, dest } | Mount::RoBind { src, dest }
+                    if src == dest =>
+                {
+                    retained
+                        .iter()
+                        .rev()
+                        .find(|previous| dest.starts_with(previous.dest()))
+                        .is_some_and(|previous| match (previous, &mount) {
+                            (Mount::Bind { src, dest }, Mount::Bind { .. })
+                            | (
+                                Mount::RoBind { src, dest },
+                                Mount::RoBind { .. },
+                            ) => src == dest,
+                            _ => false,
+                        })
+                }
+                _ => false,
+            };
+        if !redundant {
+            retained.push(mount);
+        }
+    }
+
+    retained
 }
 
 /// Directory (inside the project) that holds the on-host upper and
@@ -2777,8 +4339,17 @@ const OVERLAY_STORAGE_DIR: &str = ".ai-jail-overlays";
 /// becomes `home_u_.claude`. Preserving the full path keeps distinct
 /// destinations collision-free.
 fn overlay_storage_name(dest: &Path) -> String {
+    // A readable prefix plus a hash suffix. The prefix alone is ambiguous —
+    // it maps every non-alphanumeric character to `_`, so `/a/b` and `/a_b`
+    // collapse to the same name and two distinct overlays would share one
+    // upper/work directory (silent data confusion). The suffix is a hash of
+    // the canonicalized destination, so distinct destinations never collide.
+    use std::os::unix::ffi::OsStrExt;
+    let canonical =
+        std::fs::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf());
+    let digest = crate::audit::sha256_hex(canonical.as_os_str().as_bytes());
     let s = dest.to_string_lossy();
-    let mut name = String::with_capacity(s.len());
+    let mut name = String::with_capacity(s.len() + 17);
     for ch in s.trim_start_matches('/').chars() {
         if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
             name.push(ch);
@@ -2789,6 +4360,8 @@ fn overlay_storage_name(dest: &Path) -> String {
     if name.is_empty() {
         name.push_str("root");
     }
+    name.push('-');
+    name.push_str(&digest[..16]);
     name
 }
 
@@ -2804,10 +4377,12 @@ fn overlay_storage_name(dest: &Path) -> String {
 ///
 /// Returns `(overlay_mounts, storage_hide_mounts)`. Overlays that
 /// cannot be set up (missing source, unwritable storage, overlapping
-/// destination) are skipped with a warning — never fatal.
+/// destination) now fail the launch (fail closed): a requested overlay that
+/// silently degraded to the writable original was a security bug.
 fn overlay_mounts(
     overlay_maps: &[PathBuf],
     project_dir: &Path,
+    create_dirs: bool,
     verbose: bool,
 ) -> Result<(Vec<Mount>, Vec<Mount>), String> {
     if overlay_maps.is_empty() {
@@ -2829,12 +4404,17 @@ fn overlay_mounts(
     let mut accepted: Vec<PathBuf> = Vec::new();
 
     for dest in overlay_maps {
+        // Fail closed on every setup failure. Skipping a requested overlay
+        // (the previous behaviour) left the plain read-write project bind in
+        // place, so a user relying on copy-on-write silently modified the
+        // real files instead (audit finding; overlay is opt-in — if it cannot
+        // be provided the launch must not proceed as if it were).
         if !super::path_exists(dest) {
-            output::warn(&format!(
-                "Overlay map {} not found, skipping.",
+            return Err(format!(
+                "overlay map {} not found; refusing to launch without the \
+                 requested copy-on-write layer",
                 dest.display()
             ));
-            continue;
         }
         // Reject overlapping destinations (equal / parent / child):
         // two overlays sharing a subtree give overlayfs ambiguous
@@ -2843,27 +4423,25 @@ fn overlay_mounts(
             .iter()
             .find(|a| *a == dest || a.starts_with(dest) || dest.starts_with(a))
         {
-            output::warn(&format!(
-                "Overlay map {} overlaps {}, skipping.",
+            return Err(format!(
+                "overlay map {} overlaps {}; refusing ambiguous overlay layering",
                 dest.display(),
                 conflict.display()
             ));
-            continue;
         }
 
         let base = storage_root.join(overlay_storage_name(dest));
         let upper = base.join("upper");
         let work = base.join("work");
-        if let Err(e) =
-            create_safe_overlay_dirs(&[&storage_root, &base, &upper, &work])
-        {
-            output::warn(&format!(
-                "Overlay map {}: cannot create layer storage {}: {e}; \
-                 skipping.",
+        if let Err(e) = create_safe_overlay_dirs(
+            &[&storage_root, &base, &upper, &work],
+            create_dirs,
+        ) {
+            return Err(format!(
+                "overlay map {}: cannot create layer storage {}: {e}",
                 dest.display(),
                 base.display()
             ));
-            continue;
         }
 
         // Always surface this, even without --verbose: the feature is
@@ -2894,7 +4472,9 @@ fn overlay_mounts(
     // accident, then hide the raw storage from inside the sandbox so
     // the agent cannot read or tamper with the upper/work layers
     // directly — it must go through the overlay mount at the dest.
-    write_overlay_gitignore(&storage_root);
+    if create_dirs {
+        write_overlay_gitignore(&storage_root);
+    }
     if verbose {
         output::verbose(&format!("Overlay maps: {} active", mounts.len()));
     }
@@ -2904,8 +4484,13 @@ fn overlay_mounts(
 
 /// Create each overlay component without ever following a pre-existing
 /// symlink. Overlay storage is host-writable state, so following one could
-/// write outside the project before bwrap starts.
-fn create_safe_overlay_dirs(paths: &[&Path]) -> std::io::Result<()> {
+/// write outside the project before bwrap starts. With `create` off
+/// (`--dry-run`), existing components are still validated and missing
+/// ones are left missing.
+fn create_safe_overlay_dirs(
+    paths: &[&Path],
+    create: bool,
+) -> std::io::Result<()> {
     for path in paths {
         match path.symlink_metadata() {
             Ok(metadata)
@@ -2916,6 +4501,9 @@ fn create_safe_overlay_dirs(paths: &[&Path]) -> std::io::Result<()> {
                 ));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if !create {
+                    continue;
+                }
                 std::fs::create_dir(path)?;
                 let metadata = path.symlink_metadata()?;
                 if !metadata.is_dir() || metadata.file_type().is_symlink() {
@@ -3237,6 +4825,87 @@ mod tests {
     }
 
     #[test]
+    fn discover_mask_mounts_skips_absent_legacy_name_without_mountpoint() {
+        let project = std::env::temp_dir()
+            .join(format!("ai-jail-mask-absent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&project);
+        std::fs::create_dir_all(&project).unwrap();
+        let empty = std::env::temp_dir().join("ai-jail-mask-empty-absent");
+        let _ = std::fs::File::create(&empty).unwrap();
+
+        let mounts = discover_mask_mounts(
+            &minimal_test_config(),
+            &project,
+            &empty,
+            false,
+            false,
+        );
+
+        let legacy = project.join(".ai-jail");
+        assert!(!mounts.iter().any(|mount| matches!(
+            mount,
+            Mount::FileRoBind { dest, .. } if dest == &legacy
+        )));
+        let _ = std::fs::remove_dir_all(&project);
+        let _ = std::fs::remove_file(&empty);
+    }
+
+    #[test]
+    fn discover_mask_mounts_keeps_present_legacy_name_without_mountpoint() {
+        let project = std::env::temp_dir()
+            .join(format!("ai-jail-mask-present-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&project);
+        std::fs::create_dir_all(&project).unwrap();
+        let legacy = project.join(".ai-jail");
+        std::fs::write(&legacy, "").unwrap();
+        let empty = std::env::temp_dir().join("ai-jail-mask-empty-present");
+        let _ = std::fs::File::create(&empty).unwrap();
+
+        let mounts = discover_mask_mounts(
+            &minimal_test_config(),
+            &project,
+            &empty,
+            false,
+            false,
+        );
+
+        assert!(mounts.iter().any(|mount| matches!(
+            mount,
+            Mount::FileRoBind { dest, .. } if dest == &legacy
+        )));
+        let _ = std::fs::remove_dir_all(&project);
+        let _ = std::fs::remove_file(&empty);
+    }
+
+    #[test]
+    fn discover_mask_mounts_keeps_dangling_legacy_symlink_without_mountpoint() {
+        let project = std::env::temp_dir()
+            .join(format!("ai-jail-mask-dangling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&project);
+        std::fs::create_dir_all(&project).unwrap();
+        let legacy = project.join(".ai-jail");
+        std::os::unix::fs::symlink(project.join("nonexistent-target"), &legacy)
+            .unwrap();
+        let empty = std::env::temp_dir().join("ai-jail-mask-empty-dangling");
+        let _ = std::fs::File::create(&empty).unwrap();
+
+        let mounts = discover_mask_mounts(
+            &minimal_test_config(),
+            &project,
+            &empty,
+            false,
+            false,
+        );
+
+        assert!(mounts.iter().any(|mount| matches!(
+            mount,
+            Mount::FileRoBind { dest, .. } if dest == &legacy
+        )));
+        let _ = std::fs::remove_dir_all(&project);
+        let _ = std::fs::remove_file(&empty);
+    }
+
+    #[test]
     fn deny_temp_file_and_dir_permissions_are_000() {
         let file = new_deny_file().unwrap();
         let dir = new_deny_dir().unwrap();
@@ -3330,13 +4999,13 @@ mod tests {
                         && w[1] == empty_str
                         && w[2] == masked_str
                 }),
-                "expected glob-expanded mask for {}; args: {args:?}",
+                "expected glob-expanded mask for {}",
                 masked.display()
             );
         }
         assert!(
             !args.iter().any(|arg| arg.ends_with("public.txt")),
-            "non-matching files must not be masked; args: {args:?}"
+            "non-matching files must not be masked"
         );
 
         let _ = std::fs::remove_dir_all(&project);
@@ -3404,8 +5073,9 @@ mod tests {
             ..minimal_test_config()
         };
         let sources = MountSources::from_guard(&guard);
-        let args = build_dry_run_args_full(&config, &project, &sources, false)
-            .unwrap();
+        let args =
+            build_dry_run_args_full(&config, &project, &sources, false, None)
+                .unwrap();
 
         assert!(args.windows(3).any(|w| {
             w[0] == "--ro-bind"
@@ -3479,6 +5149,7 @@ mod tests {
             &std::env::temp_dir(),
             &sources,
             false,
+            None,
         )
         .unwrap();
 
@@ -3486,6 +5157,72 @@ mod tests {
         assert!(!args.iter().any(|arg| arg == &private.display().to_string()));
 
         let _ = std::fs::remove_dir_all(&runtime);
+    }
+
+    fn x11_dry_run_args(config: &Config) -> Vec<String> {
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+        let sources = MountSources::from_guard(&guard);
+        build_dry_run_args_full(
+            config,
+            &std::env::temp_dir(),
+            &sources,
+            false,
+            None,
+        )
+        .unwrap()
+    }
+
+    fn sets_env(args: &[String], name: &str, value: &str) -> bool {
+        args.windows(3)
+            .any(|w| w[0] == "--setenv" && w[1] == name && w[2] == value)
+    }
+
+    #[test]
+    fn x11_is_passed_through_without_display() {
+        // `--x11` is its own capability: X11-only apps and browsers use it
+        // instead of `--display` (README "Browsers").
+        let _env = ENV_LOCK.lock().unwrap();
+        let _display = EnvVarGuard::set("DISPLAY", ":42");
+        let _xauth = EnvVarGuard::remove("XAUTHORITY");
+        let _wayland = EnvVarGuard::remove("WAYLAND_DISPLAY");
+        let config = Config {
+            no_display: Some(true),
+            x11: Some(true),
+            ..minimal_test_config()
+        };
+        let args = x11_dry_run_args(&config);
+        assert!(sets_env(&args, "DISPLAY", ":42"));
+    }
+
+    #[test]
+    fn display_without_x11_passes_no_x11() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let _display = EnvVarGuard::set("DISPLAY", ":42");
+        let _xauth = EnvVarGuard::remove("XAUTHORITY");
+        let config = Config {
+            no_display: Some(false),
+            x11: None,
+            ..minimal_test_config()
+        };
+        let args = x11_dry_run_args(&config);
+        assert!(!args.iter().any(|arg| arg == "DISPLAY"));
+        assert!(!args.iter().any(|arg| arg == "/tmp/.X11-unix"));
+    }
+
+    #[test]
+    fn x11_stays_off_under_lockdown() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let _display = EnvVarGuard::set("DISPLAY", ":42");
+        let _xauth = EnvVarGuard::remove("XAUTHORITY");
+        let config = Config {
+            lockdown: Some(true),
+            x11: Some(true),
+            ..minimal_test_config()
+        };
+        let args = x11_dry_run_args(&config);
+        assert!(!args.iter().any(|arg| arg == "DISPLAY"));
+        assert!(!args.iter().any(|arg| arg == "/tmp/.X11-unix"));
     }
 
     #[test]
@@ -3515,6 +5252,7 @@ mod tests {
             &std::env::temp_dir(),
             &sources,
             false,
+            None,
         )
         .unwrap();
         let bus_str = bus.display().to_string();
@@ -3534,12 +5272,607 @@ mod tests {
             &std::env::temp_dir(),
             &sources,
             false,
+            None,
         )
         .unwrap();
         assert!(!args.iter().any(|arg| arg == &bus_str));
         assert!(!args.iter().any(|arg| arg == &private_str));
 
         let _ = std::fs::remove_dir_all(&runtime);
+    }
+
+    #[test]
+    fn audio_sockets_in_binds_only_real_sockets() {
+        use std::os::unix::net::UnixListener;
+
+        let runtime = std::env::temp_dir()
+            .join(format!("ai-jail-audio-sockets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&runtime);
+        std::fs::create_dir_all(runtime.join("pulse")).unwrap();
+        // A real socket is picked up.
+        let pipewire = runtime.join("pipewire-0");
+        let _listener = UnixListener::bind(&pipewire).unwrap();
+        // A regular file with a socket's name is not.
+        std::fs::write(runtime.join("pipewire-0-manager"), "").unwrap();
+        // A symlink to the real socket is skipped rather than followed
+        // out of the validated tree.
+        std::os::unix::fs::symlink(&pipewire, runtime.join("pulse/native"))
+            .unwrap();
+
+        let sockets = audio_sockets_in(&runtime);
+        assert_eq!(sockets, vec![pipewire]);
+
+        let _ = std::fs::remove_dir_all(&runtime);
+    }
+
+    #[test]
+    fn audio_socket_paths_rejects_unvalidated_runtime_dir() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let runtime = std::env::temp_dir()
+            .join(format!("ai-jail-audio-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&runtime);
+        std::fs::create_dir_all(&runtime).unwrap();
+        let _xdg = EnvVarGuard::set("XDG_RUNTIME_DIR", runtime.as_os_str());
+
+        // A temp dir is never the invoking user's validated runtime
+        // dir, so no socket may be exposed through it.
+        assert!(audio_socket_paths().is_empty());
+
+        let _ = std::fs::remove_dir_all(&runtime);
+    }
+
+    #[test]
+    fn audio_dry_run_binds_nothing_without_validated_runtime_dir() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let runtime = std::env::temp_dir()
+            .join(format!("ai-jail-audio-dry-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&runtime);
+        std::fs::create_dir_all(runtime.join("pulse")).unwrap();
+        let _listener =
+            std::os::unix::net::UnixListener::bind(runtime.join("pipewire-0"))
+                .unwrap();
+        let _xdg = EnvVarGuard::set("XDG_RUNTIME_DIR", runtime.as_os_str());
+
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+        let config = Config {
+            audio: Some(true),
+            ..minimal_test_config()
+        };
+        let sources = MountSources::from_guard(&guard);
+        let args = build_dry_run_args_full(
+            &config,
+            &std::env::temp_dir(),
+            &sources,
+            false,
+            None,
+        )
+        .unwrap();
+
+        let socket = runtime.join("pipewire-0").display().to_string();
+        assert!(!args.windows(3).any(|w| w[0] == "--bind" && w[1] == socket));
+
+        let _ = std::fs::remove_dir_all(&runtime);
+    }
+
+    #[test]
+    fn audio_dry_run_skips_in_lockdown() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let _xdg = EnvVarGuard::remove("XDG_RUNTIME_DIR");
+
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+        let config = Config {
+            audio: Some(true),
+            lockdown: Some(true),
+            ..minimal_test_config()
+        };
+        let sources = MountSources::from_guard(&guard);
+        let args = build_dry_run_args_full(
+            &config,
+            &std::env::temp_dir(),
+            &sources,
+            false,
+            None,
+        )
+        .unwrap();
+
+        for sub in AUDIO_SOCKET_SUBPATHS {
+            assert!(!args.iter().any(|arg| arg.contains(sub)));
+        }
+    }
+
+    #[test]
+    fn wsl_gpu_uses_a_device_bind_for_character_devices() {
+        let device = Path::new("/dev/null");
+        let mount = discover_wsl_gpu_at(device, false).unwrap();
+        assert_eq!(mount.to_args(), ["--dev-bind", "/dev/null", "/dev/null"]);
+        assert!(discover_wsl_gpu_at(Path::new("/dev"), false).is_none());
+        assert!(
+            discover_wsl_gpu_at(Path::new("/dev/no-such-ai-jail-gpu"), false)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn wsl_gpu_mount_discovery_respects_gpu_and_lockdown_settings() {
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+        let sources = MountSources::from_guard(&guard);
+        let dxg = super::super::WSL_GPU_DEVICE;
+        let has_dxg = |config: &Config| {
+            discover_mounts_full(
+                config,
+                &std::env::temp_dir(),
+                &sources,
+                false,
+                false,
+            )
+            .unwrap()
+            .gpu
+            .iter()
+            .any(|mount| mount.to_args() == ["--dev-bind", dxg, dxg])
+        };
+
+        assert!(!has_dxg(&Config {
+            no_gpu: Some(true),
+            ..minimal_test_config()
+        }));
+        assert!(!has_dxg(&Config {
+            lockdown: Some(true),
+            no_gpu: Some(false),
+            ..minimal_test_config()
+        }));
+        assert_eq!(
+            has_dxg(&Config {
+                no_gpu: Some(false),
+                ..minimal_test_config()
+            }),
+            super::super::is_wsl_gpu_device(Path::new(dxg))
+        );
+    }
+
+    #[test]
+    fn kvm_dry_run_binds_dev_kvm_only_when_enabled() {
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+        let sources = MountSources::from_guard(&guard);
+        let has_kvm = |config: &Config| {
+            build_dry_run_args_full(
+                config,
+                &std::env::temp_dir(),
+                &sources,
+                false,
+                None,
+            )
+            .unwrap()
+            .windows(3)
+            .any(|w| w == ["--dev-bind", "/dev/kvm", "/dev/kvm"])
+        };
+
+        assert!(!has_kvm(&minimal_test_config()));
+        assert!(!has_kvm(&Config {
+            kvm: Some(true),
+            lockdown: Some(true),
+            ..minimal_test_config()
+        }));
+        let enabled = Config {
+            kvm: Some(true),
+            ..minimal_test_config()
+        };
+        assert_eq!(has_kvm(&enabled), Path::new("/dev/kvm").exists());
+    }
+
+    #[test]
+    fn discover_kvm_binds_only_a_character_device() {
+        let root = std::env::temp_dir()
+            .join(format!("ai-jail-kvm-node-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("file");
+        std::fs::write(&file, "").unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink("/dev/null", &link).unwrap();
+
+        // /dev/null stands in for /dev/kvm: any character device binds.
+        let null = Path::new("/dev/null");
+        assert!(matches!(
+            discover_kvm_at(null, false).as_slice(),
+            [Mount::DevBind { src, dest }] if src == null && dest == null
+        ));
+        assert!(discover_kvm_at(&file, false).is_empty());
+        assert!(discover_kvm_at(&root, false).is_empty());
+        assert!(discover_kvm_at(&link, false).is_empty());
+        assert!(discover_kvm_at(&root.join("missing"), false).is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn filtered_egress_dry_run_wires_socket_bridge_and_env() {
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+        let config = Config {
+            allow_hosts: vec!["api.anthropic.com".into()],
+            allow_private_hosts: vec!["git.internal.example".into()],
+            ..minimal_test_config()
+        };
+        let sources = MountSources::from_guard(&guard);
+        let sock = PathBuf::from("/tmp/ai-jail-proxy-test.sock");
+        let args = build_dry_run_args_full(
+            &config,
+            &std::env::temp_dir(),
+            &sources,
+            false,
+            Some(&sock),
+        )
+        .unwrap();
+
+        // The private netns stays: filtered is not unrestricted network.
+        assert!(args.iter().any(|arg| arg == "--unshare-net"));
+        // The proxy socket is bind-mounted at the fixed internal path,
+        // after the /tmp tmpfs mount that backs its parent.
+        let sock_src = sock.display().to_string();
+        let sock_dest = crate::proxy::IN_SANDBOX_SOCK_PATH.to_string();
+        let tmpfs_tmp = args
+            .windows(2)
+            .position(|w| w[0] == "--tmpfs" && w[1] == "/tmp")
+            .expect("expected /tmp tmpfs mount");
+        let socket_mount = args
+            .windows(3)
+            .position(|w| {
+                w[0] == "--bind" && w[1] == sock_src && w[2] == sock_dest
+            })
+            .expect("expected proxy socket bind mount");
+        assert!(socket_mount > tmpfs_tmp);
+        // The wrapper is forced even with every restriction control
+        // off, and gets the bridge port forwarded.
+        assert!(args.iter().any(|arg| arg == "--landlock-exec"));
+        let port_pos = args
+            .iter()
+            .position(|arg| arg == "--proxy-bridge-port")
+            .expect("expected --proxy-bridge-port in wrapper args");
+        assert_eq!(args[port_pos + 1], crate::proxy::BRIDGE_PORT.to_string());
+        // The wrapper also sees the allowlist: its inner Landlock net
+        // ruleset keys the bridge-port rule off network_mode().
+        let host_pos = args
+            .windows(2)
+            .position(|w| w[0] == "--allow-host")
+            .expect("expected --allow-host in wrapper args");
+        assert_eq!(args[host_pos + 1], "api.anthropic.com");
+        let private_host_pos = args
+            .windows(2)
+            .position(|w| w[0] == "--allow-private-host")
+            .expect("expected --allow-private-host in wrapper args");
+        assert_eq!(args[private_host_pos + 1], "git.internal.example");
+        // The forced proxy env names the in-sandbox bridge port, and
+        // Linux loopback belongs to the private network namespace, so local
+        // client/server traffic bypasses the proxy without reaching the host.
+        let url = format!("http://127.0.0.1:{}", crate::proxy::BRIDGE_PORT);
+        assert!(args.windows(3).any(|w| {
+            w[0] == "--setenv" && w[1] == "http_proxy" && w[2] == url
+        }));
+        assert!(args.windows(3).any(|w| {
+            w[0] == "--setenv" && w[1] == "HTTPS_PROXY" && w[2] == url
+        }));
+        assert!(args.windows(3).any(|w| {
+            w[0] == "--setenv"
+                && w[1] == "no_proxy"
+                && w[2] == "127.0.0.1,localhost,::1"
+        }));
+        // The outer proxy's own TCP port never appears.
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.contains("ai-jail-proxy-test")
+                    && arg != &sock_src)
+        );
+    }
+
+    #[test]
+    fn filtered_egress_without_proxy_socket_fails_closed() {
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+        let config = Config {
+            allow_hosts: vec!["api.anthropic.com".into()],
+            ..minimal_test_config()
+        };
+        let sources = MountSources::from_guard(&guard);
+        let result = build_dry_run_args_full(
+            &config,
+            &std::env::temp_dir(),
+            &sources,
+            false,
+            None,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn forward_port_dry_run_mounts_socket_and_forces_wrapper() {
+        // `http_proxy` and friends are on the default inherit allowlist,
+        // so a tester shell exporting them would leak `--setenv`
+        // entries into the dry-run argv. Strip them for a hermetic run.
+        let _env = ENV_LOCK.lock().unwrap();
+        let _http_proxy = EnvVarGuard::remove("http_proxy");
+        let _https_proxy = EnvVarGuard::remove("https_proxy");
+        let _all_proxy = EnvVarGuard::remove("all_proxy");
+        let _no_proxy = EnvVarGuard::remove("no_proxy");
+        let _http_proxy_upper = EnvVarGuard::remove("HTTP_PROXY");
+        let _https_proxy_upper = EnvVarGuard::remove("HTTPS_PROXY");
+        let _all_proxy_upper = EnvVarGuard::remove("ALL_PROXY");
+        let _no_proxy_upper = EnvVarGuard::remove("NO_PROXY");
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+        let config = Config {
+            forward_ports: vec![49374],
+            ..minimal_test_config()
+        };
+        let sources = MountSources::from_guard(&guard);
+        let sock = PathBuf::from("/tmp/ai-jail-forward-test.49374.sock");
+        let args = build_dry_run_args_forwarded(
+            &config,
+            &std::env::temp_dir(),
+            &sources,
+            false,
+            None,
+            &crate::sandbox::BridgeSockets {
+                forward: vec![(49374, sock.clone())],
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+
+        // No network flag: the private netns stays and the forward
+        // crosses it through the socket only.
+        assert!(args.iter().any(|arg| arg == "--unshare-net"));
+        let tmpfs_tmp = args
+            .windows(2)
+            .position(|w| w[0] == "--tmpfs" && w[1] == "/tmp")
+            .expect("expected /tmp tmpfs mount");
+        let dest = crate::proxy::forward_in_sandbox_path(49374)
+            .display()
+            .to_string();
+        let socket_mount = args
+            .windows(3)
+            .position(|w| {
+                w[0] == "--bind"
+                    && w[1] == sock.display().to_string()
+                    && w[2] == dest
+            })
+            .expect("expected forward socket bind mount");
+        assert!(socket_mount > tmpfs_tmp);
+        // The wrapper is forced (it spawns the bridge) and sees the port.
+        assert!(args.iter().any(|arg| arg == "--landlock-exec"));
+        let pos = args
+            .iter()
+            .position(|arg| arg == "--forward-port")
+            .expect("expected --forward-port in wrapper args");
+        assert_eq!(args[pos + 1], "49374");
+        // Forwarding is not filtered egress: no proxy env, no bridge port.
+        assert!(!args.iter().any(|arg| arg == "--proxy-bridge-port"));
+        assert!(!args.iter().any(|arg| arg == "http_proxy"));
+    }
+
+    #[test]
+    fn forward_port_under_filtered_egress_exempts_loopback_from_proxy() {
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+        let config = Config {
+            allow_hosts: vec!["api.anthropic.com".into()],
+            forward_ports: vec![49374],
+            ..minimal_test_config()
+        };
+        let sources = MountSources::from_guard(&guard);
+        let args = build_dry_run_args_forwarded(
+            &config,
+            &std::env::temp_dir(),
+            &sources,
+            false,
+            Some(Path::new("/tmp/ai-jail-proxy-test.sock")),
+            &crate::sandbox::BridgeSockets {
+                forward: vec![(
+                    49374,
+                    PathBuf::from("/tmp/ai-jail-forward-test.49374.sock"),
+                )],
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+
+        for key in ["no_proxy", "NO_PROXY"] {
+            assert!(
+                args.windows(3).any(|w| {
+                    w[0] == "--setenv"
+                        && w[1] == key
+                        && w[2] == "127.0.0.1,localhost,::1"
+                }),
+                "{key}"
+            );
+        }
+        let url = format!("http://127.0.0.1:{}", crate::proxy::BRIDGE_PORT);
+        assert!(args.windows(3).any(|w| {
+            w[0] == "--setenv" && w[1] == "http_proxy" && w[2] == url
+        }));
+    }
+
+    #[test]
+    fn forward_port_without_its_socket_fails_closed() {
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+        let config = Config {
+            forward_ports: vec![49374, 8080],
+            ..minimal_test_config()
+        };
+        let sources = MountSources::from_guard(&guard);
+        let result = build_dry_run_args_forwarded(
+            &config,
+            &std::env::temp_dir(),
+            &sources,
+            false,
+            None,
+            &crate::sandbox::BridgeSockets {
+                forward: vec![(49374, PathBuf::from("/tmp/only-one.sock"))],
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(result.unwrap_err().contains("--forward-port 8080"));
+    }
+
+    #[test]
+    fn publish_port_dry_run_mounts_socket_and_forces_wrapper() {
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+        let config = Config {
+            publish_ports: vec![4096],
+            ..minimal_test_config()
+        };
+        let sources = MountSources::from_guard(&guard);
+        let sock = PathBuf::from("/tmp/ai-jail-publish-test.4096.sock");
+        let args = build_dry_run_args_forwarded(
+            &config,
+            &std::env::temp_dir(),
+            &sources,
+            false,
+            None,
+            &crate::sandbox::BridgeSockets {
+                publish: vec![(4096, sock.clone())],
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+
+        // The private netns stays: only the named port crosses it.
+        assert!(args.iter().any(|arg| arg == "--unshare-net"));
+        let tmpfs_tmp = args
+            .windows(2)
+            .position(|w| w[0] == "--tmpfs" && w[1] == "/tmp")
+            .expect("expected /tmp tmpfs mount");
+        let dest = crate::proxy::publish_in_sandbox_path(4096)
+            .display()
+            .to_string();
+        let socket_mount = args
+            .windows(3)
+            .position(|w| {
+                w[0] == "--bind"
+                    && w[1] == sock.display().to_string()
+                    && w[2] == dest
+            })
+            .expect("expected publish socket bind mount");
+        assert!(socket_mount > tmpfs_tmp);
+        // The wrapper is forced (it spawns the bridge) and sees the port.
+        assert!(args.iter().any(|arg| arg == "--landlock-exec"));
+        let pos = args
+            .iter()
+            .position(|arg| arg == "--publish-port")
+            .expect("expected --publish-port in wrapper args");
+        assert_eq!(args[pos + 1], "4096");
+        assert!(!args.iter().any(|arg| arg == "--forward-port"));
+        assert!(!args.iter().any(|arg| arg == "--proxy-bridge-port"));
+    }
+
+    #[test]
+    fn publish_port_without_its_socket_fails_closed() {
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+        let config = Config {
+            publish_ports: vec![4096],
+            ..minimal_test_config()
+        };
+        let sources = MountSources::from_guard(&guard);
+        let result = build_dry_run_args_forwarded(
+            &config,
+            &std::env::temp_dir(),
+            &sources,
+            false,
+            None,
+            &crate::sandbox::BridgeSockets::default(),
+            false,
+        );
+        assert!(result.unwrap_err().contains("--publish-port 4096"));
+    }
+
+    #[test]
+    fn filtered_lockdown_forces_placeholder_env() {
+        // Under lockdown the env_pass path never runs, so phantom
+        // secrets would otherwise never reach the child: the bound
+        // KEY=placeholder entries are forced alongside the proxy env.
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+        let mut config = Config {
+            lockdown: Some(true),
+            allow_hosts: vec!["api.anthropic.com".into()],
+            env_pass: vec!["KEY=AIJAIL-PHANTOM-0123456789abcdef".into()],
+            ..minimal_test_config()
+        };
+        config
+            .secret_hosts
+            .insert("KEY".into(), "api.anthropic.com".into());
+        let sources = MountSources::from_guard(&guard);
+        let sock = PathBuf::from("/tmp/ai-jail-proxy-test.sock");
+        let args = build_dry_run_args_full(
+            &config,
+            &std::env::temp_dir(),
+            &sources,
+            false,
+            Some(&sock),
+        )
+        .unwrap();
+        assert!(args.windows(3).any(|w| {
+            w[0] == "--setenv"
+                && w[1] == "KEY"
+                && w[2] == "AIJAIL-PHANTOM-0123456789abcdef"
+        }));
+        // And never a real value: the only KEY setenv is the
+        // placeholder.
+        assert!(!args.windows(3).any(|w| {
+            w[0] == "--setenv"
+                && w[1] == "KEY"
+                && !w[2].starts_with("AIJAIL-PHANTOM-")
+        }));
+    }
+
+    #[test]
+    fn non_filtered_dry_run_has_no_proxy_wiring() {
+        // See `forward_port_dry_run_mounts_socket_and_forces_wrapper`:
+        // allowlisted proxy vars from the tester shell would otherwise
+        // appear as `--setenv` entries and fail this assertion.
+        let _env = ENV_LOCK.lock().unwrap();
+        let _http_proxy = EnvVarGuard::remove("http_proxy");
+        let _https_proxy = EnvVarGuard::remove("https_proxy");
+        let _all_proxy = EnvVarGuard::remove("all_proxy");
+        let _no_proxy = EnvVarGuard::remove("no_proxy");
+        let _http_proxy_upper = EnvVarGuard::remove("HTTP_PROXY");
+        let _https_proxy_upper = EnvVarGuard::remove("HTTPS_PROXY");
+        let _all_proxy_upper = EnvVarGuard::remove("ALL_PROXY");
+        let _no_proxy_upper = EnvVarGuard::remove("NO_PROXY");
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+        let config = minimal_test_config();
+        let sources = MountSources::from_guard(&guard);
+        let args = build_dry_run_args_full(
+            &config,
+            &std::env::temp_dir(),
+            &sources,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(!args.iter().any(|arg| arg == "--proxy-bridge-port"));
+        assert!(
+            !args
+                .windows(3)
+                .any(|w| { w[0] == "--setenv" && w[1] == "http_proxy" })
+        );
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg == crate::proxy::IN_SANDBOX_SOCK_PATH)
+        );
     }
 
     #[test]
@@ -3576,7 +5909,7 @@ mod tests {
         });
         assert!(
             found,
-            "default behavior must auto-mask .ai-jail with the empty tempfile; args: {args:?}"
+            "default behavior must auto-mask .ai-jail with the empty tempfile"
         );
 
         let _ = std::fs::remove_dir_all(&project);
@@ -3613,7 +5946,7 @@ mod tests {
         });
         assert!(
             !found,
-            "no_hide_config=true must skip the auto-mask of .ai-jail; args: {args:?}"
+            "no_hide_config=true must skip the auto-mask of .ai-jail"
         );
 
         let _ = std::fs::remove_dir_all(&project);
@@ -3640,6 +5973,7 @@ mod tests {
         let mounts = discover_browser_state_mount(
             &config,
             Some(crate::config::BrowserProfile::Soft),
+            true,
             false,
         );
 
@@ -3656,6 +5990,49 @@ mod tests {
         assert!(
             expected.is_dir(),
             "soft profile should pre-create the state dir on disk"
+        );
+
+        let _ = std::fs::remove_dir_all(&fake_home);
+    }
+
+    /// `--dry-run` prints the soft profile's bind but must not create the
+    /// profile directory on the host.
+    #[test]
+    fn dry_run_does_not_create_browser_state_dir() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let fake_home = std::env::temp_dir()
+            .join(format!("ai-jail-browser-dry-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fake_home);
+        std::fs::create_dir_all(&fake_home).unwrap();
+        let _home = EnvVarGuard::set("HOME", fake_home.as_os_str());
+
+        let config = Config {
+            command: vec!["chromium".into()],
+            browser_profile: Some("soft".into()),
+            ..minimal_test_config()
+        };
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+        let output = dry_run(
+            &guard,
+            &config,
+            &fake_home,
+            false,
+            None,
+            &crate::sandbox::BridgeSockets::default(),
+            false,
+        )
+        .unwrap();
+
+        let state = fake_home.join(".local/share/ai-jail/browsers/chromium");
+        assert!(
+            output.contains(&state.display().to_string()),
+            "dry run should still show the profile bind: {output}"
+        );
+        assert!(
+            !fake_home.join(".local").exists(),
+            "dry run must not create {}",
+            state.display()
         );
 
         let _ = std::fs::remove_dir_all(&fake_home);
@@ -3680,6 +6057,7 @@ mod tests {
         let mounts = discover_browser_state_mount(
             &config,
             Some(crate::config::BrowserProfile::Hard),
+            true,
             false,
         );
         assert!(
@@ -3735,7 +6113,7 @@ mod tests {
         assert_eq!(
             occurrences, 1,
             "Exactly one --ro-bind for .ai-jail expected, got {occurrences}.\n\
-             Auto-mask dedup is broken — full args: {args:?}"
+             Auto-mask dedup is broken"
         );
 
         let _ = std::fs::remove_dir_all(&project);
@@ -3830,6 +6208,173 @@ mod tests {
     }
 
     #[test]
+    fn nested_extra_mounts_emit_parent_first_so_children_win() {
+        // Regression for #183: bwrap gives the later mount precedence, so a
+        // child destination emitted before an ancestor mount is silently
+        // shadowed by it. The auto-injected toolchain cache map for
+        // `~/.cache` is appended after user maps, which is exactly how a
+        // user `--rw-map ~/.cache/deno` was lost.
+        let parent_src = PathBuf::from("/store/xdg");
+        let parent_dest = PathBuf::from("/home/u/.cache");
+        let child_src = PathBuf::from("/home/u/.cache/deno");
+        let mounts = extra_mounts_with_check(
+            // Insertion order is the bug's shape: child listed first, the
+            // auto-injected parent (appended later) second.
+            &[
+                child_src.clone(),
+                format!("{}:{}", parent_src.display(), parent_dest.display())
+                    .into(),
+            ],
+            &[],
+            |_| true,
+        );
+
+        let parent_index = mounts
+            .iter()
+            .position(|m| m.dest() == parent_dest)
+            .expect("parent mount present");
+        let child_index = mounts
+            .iter()
+            .position(|m| m.dest() == child_src)
+            .expect("child mount present");
+        assert!(
+            parent_index < child_index,
+            "parent must be mounted before the nested child ({mounts:?})"
+        );
+    }
+
+    #[test]
+    fn same_path_map_under_a_same_path_ancestor_is_dropped() {
+        // Regression for #196: with the parent-first sort, a file map
+        // whose host path is a symlink (e.g. ~/.local/bin/claude) lands
+        // after the auto-injected directory map of its parent
+        // (~/.local/bin, from mise_auto_map_dirs), and bwrap refuses to
+        // "mount on symlink destination". The inner same-path bind is
+        // redundant — the ancestor's mount already brings the subtree in —
+        // so it is dropped instead.
+        let mounts = extra_mounts_with_check(
+            &[],
+            &[
+                PathBuf::from("/home/u/.local/bin/claude"),
+                PathBuf::from("/home/u/.local/bin"),
+            ],
+            |_| true,
+        );
+        assert!(
+            mounts
+                .iter()
+                .any(|m| m.dest() == Path::new("/home/u/.local/bin")),
+            "ancestor dir mount must remain: {mounts:?}"
+        );
+        assert!(
+            !mounts
+                .iter()
+                .any(|m| m.dest() == Path::new("/home/u/.local/bin/claude")),
+            "redundant inner mount must be dropped: {mounts:?}"
+        );
+    }
+
+    #[test]
+    fn same_path_dedupe_keeps_alternate_destination_parent() {
+        // An inner same-path mount is not redundant when its ancestor has
+        // an alternate destination (source != destination): the in-sandbox
+        // subtree then shows the other source, not the host path. This is
+        // the #183 toolchain-cache shape and both mounts must survive.
+        let mounts = extra_mounts_with_check(
+            &[
+                PathBuf::from("/home/u/.cache/deno"),
+                PathBuf::from("/store/xdg:/home/u/.cache"),
+            ],
+            &[],
+            |_| true,
+        );
+        assert_eq!(mounts.len(), 2, "{mounts:?}");
+    }
+
+    #[test]
+    fn same_path_dedupe_keeps_child_below_redirected_ancestor() {
+        // The outer same-path map does not make the child redundant:
+        // the intervening alternate source replaces that subtree.
+        for writable in [false, true] {
+            let maps = vec![
+                PathBuf::from("/home/u/config/nested/settings"),
+                PathBuf::from("/home/u/config"),
+                PathBuf::from("/store/defaults:/home/u/config/nested"),
+            ];
+            let mounts = if writable {
+                extra_mounts_with_check(&maps, &[], |_| true)
+            } else {
+                extra_mounts_with_check(&[], &maps, |_| true)
+            };
+            let destinations: Vec<_> =
+                mounts.iter().map(|mount| mount.dest()).collect();
+            assert_eq!(
+                destinations,
+                vec![
+                    Path::new("/home/u/config"),
+                    Path::new("/home/u/config/nested"),
+                    Path::new("/home/u/config/nested/settings"),
+                ],
+                "child must override the alternate source (writable={writable})"
+            );
+        }
+    }
+
+    #[test]
+    fn same_path_dedupe_honors_the_last_mount_at_equal_depth() {
+        let mounts = extra_mounts_with_check(
+            &[],
+            &[
+                PathBuf::from("/home/u/config"),
+                PathBuf::from("/store/defaults:/home/u/config/nested"),
+                PathBuf::from("/home/u/config/nested"),
+            ],
+            |_| true,
+        );
+        assert_eq!(mounts.len(), 3, "{mounts:?}");
+
+        let mounts = extra_mounts_with_check(
+            &[],
+            &[
+                PathBuf::from("/home/u/config"),
+                PathBuf::from("/store/defaults:/home/u/config"),
+                PathBuf::from("/home/u/config/nested"),
+            ],
+            |_| true,
+        );
+        assert_eq!(mounts.len(), 3, "{mounts:?}");
+
+        let mounts = extra_mounts_with_check(
+            &[],
+            &[
+                PathBuf::from("/store/defaults:/home/u/config"),
+                PathBuf::from("/home/u/config"),
+                PathBuf::from("/home/u/config/nested"),
+            ],
+            |_| true,
+        );
+        assert_eq!(mounts.len(), 2, "{mounts:?}");
+    }
+
+    #[test]
+    fn same_path_dedupe_drops_writable_inner_over_writable_ancestor() {
+        // The rw twin of the #196 shape: a same-path rw file under a
+        // same-path rw directory bind is likewise redundant.
+        // (Writability-mismatched overlaps never reach this dedupe: the
+        // ro/rw overlap guard above rejects them first.)
+        let mounts = extra_mounts_with_check(
+            &[
+                PathBuf::from("/home/u/.local/share/claude/key"),
+                PathBuf::from("/home/u/.local/share/claude"),
+            ],
+            &[],
+            |_| true,
+        );
+        assert_eq!(mounts.len(), 1, "{mounts:?}");
+        assert_eq!(mounts[0].dest(), Path::new("/home/u/.local/share/claude"));
+    }
+
+    #[test]
     fn extra_mounts_reject_non_utf8_before_source_check() {
         use std::os::unix::ffi::OsStringExt;
 
@@ -3908,6 +6453,143 @@ mod tests {
         )));
 
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn no_private_home_with_docker_config_does_not_mount_whole_docker_dir() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let home = std::env::temp_dir().join(format!(
+            "ai-jail-bwrap-docker-config-home-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let docker_dir = home.join(".docker");
+        std::fs::create_dir_all(&docker_dir).unwrap();
+        std::fs::write(docker_dir.join("config.json"), "{}\n").unwrap();
+        std::fs::write(docker_dir.join("key.pem"), "secret\n").unwrap();
+
+        let _home = EnvVarGuard::set("HOME", &home);
+        let config = Config {
+            private_home: Some(false),
+            docker_config: Some(true),
+            ..Config::default()
+        };
+        let exempt = super::super::dotdir_exemptions(&config);
+        let mounts =
+            discover_home_dotfiles_full(&config, false, &exempt, false, false);
+
+        assert!(
+            !mounts.iter().any(|m| m.dest() == docker_dir),
+            "--no-private-home --docker-config must not bind the whole \
+             ~/.docker directory: {mounts:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn protect_git_metadata_mounts_hooks_config_and_gitmodules_read_only_after_project()
+     {
+        let root = std::env::temp_dir()
+            .join(format!("ai-jail-bwrap-protect-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let project = root.join("project");
+        std::fs::create_dir_all(project.join(".git/hooks")).unwrap();
+        std::fs::write(project.join(".git/config"), "[core]\n").unwrap();
+        std::fs::write(project.join(".gitmodules"), "[submodule \"x\"]\n")
+            .unwrap();
+        let empty = root.join("empty");
+        std::fs::write(&empty, "").unwrap();
+
+        let off = discover_git_metadata_mounts(
+            &Config::default(),
+            &project,
+            &empty,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(off.is_empty());
+
+        let enabled = Config {
+            protect_git_metadata: Some(true),
+            ..Config::default()
+        };
+        let mounts = discover_git_metadata_mounts(
+            &enabled, &project, &empty, false, false, false, false,
+        );
+        assert!(mounts.iter().any(|m| matches!(
+            m,
+            Mount::RoBind { dest, .. } if dest == &project.join(".git/hooks")
+        )));
+        assert!(mounts.iter().any(|m| matches!(
+            m,
+            Mount::FileRoBind { src, dest }
+                if src == &project.join(".git/config")
+                    && dest == &project.join(".git/config")
+        )));
+        assert!(mounts.iter().any(|m| matches!(
+            m,
+            Mount::FileRoBind { src, dest }
+                if src == &project.join(".gitmodules")
+                    && dest == &project.join(".gitmodules")
+        )));
+
+        // Ordering check in MountSet: git_metadata_protect follows project and
+        // precedes mask/deny.
+        let set = MountSet {
+            project: project_mount(&project, false),
+            git_metadata_protect: mounts,
+            mask: vec![Mount::FileRoBind {
+                src: empty.clone(),
+                dest: project.join(".git/config"),
+            }],
+            ..MountSet::default()
+        };
+        let args = set.all_mount_args();
+        let bind_project_pos = args
+            .windows(3)
+            .position(|w| {
+                w[0] == "--bind" && w[2] == project.display().to_string()
+            })
+            .expect("project bind");
+        let ro_hooks_pos = args
+            .windows(3)
+            .position(|w| {
+                w[0] == "--ro-bind"
+                    && w[2] == project.join(".git/hooks").display().to_string()
+            })
+            .expect("ro hooks bind");
+        let mask_config_pos = args
+            .windows(3)
+            .rposition(|w| {
+                w[0] == "--ro-bind"
+                    && w[1] == empty.display().to_string()
+                    && w[2] == project.join(".git/config").display().to_string()
+            })
+            .expect("mask config bind");
+        assert!(ro_hooks_pos > bind_project_pos);
+        assert!(mask_config_pos > ro_hooks_pos);
+
+        // Absent .gitmodules must not be created on disk when create_dirs=true.
+        let bare_project = root.join("bare-project");
+        std::fs::create_dir_all(bare_project.join(".git")).unwrap();
+        let created = discover_git_metadata_mounts(
+            &enabled,
+            &bare_project,
+            &empty,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(!bare_project.join(".gitmodules").exists());
+        assert!(bare_project.join(".git/hooks").is_dir());
+        assert!(bare_project.join(".git/config").is_file());
+        assert_eq!(created.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Index of the first exact `[flag, src, dest]` triple in the args.
@@ -4007,6 +6689,48 @@ mod tests {
         let project_at = mount_arg_index(&args, "--bind", &project, &project);
         let ro_map_at = mount_arg_index(&args, "--ro-bind", &outside, &outside);
         assert!(ro_map_at < project_at);
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn project_dir_ro_map_does_not_shadow_the_project_rw_bind() {
+        // Issue #149: a global ro-map of the project directory itself must not
+        // win over the project's own read-write bind (which would make the whole
+        // project read-only). The ro-map is emitted BEFORE the project bind so
+        // the later rw project bind takes precedence.
+        let _lock = ENV_LOCK.lock().unwrap();
+        let home = std::env::temp_dir().join(format!(
+            "ai-jail-map-order-projdir-home-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let project = home.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let _home = EnvVarGuard::set("HOME", &home);
+
+        let config = Config {
+            ro_maps: vec![project.clone()],
+            ..minimal_test_config()
+        };
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+        let args = build_dry_run_args(
+            &config,
+            &project,
+            guard.hosts_mount(),
+            guard.resolv_mount(),
+            guard.empty_path(),
+            false,
+        )
+        .unwrap();
+
+        let project_at = mount_arg_index(&args, "--bind", &project, &project);
+        let ro_map_at = mount_arg_index(&args, "--ro-bind", &project, &project);
+        assert!(
+            ro_map_at < project_at,
+            "project-dir ro-map must precede the project rw bind so rw wins"
+        );
 
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -4131,6 +6855,13 @@ mod tests {
             .any(|w| w[0] == "--ro-bind" && w[1] == p && w[2] == p)
     }
 
+    fn has_symlink(args: &[String], src: &Path, dest: &Path) -> bool {
+        let src = src.display().to_string();
+        let dest = dest.display().to_string();
+        args.windows(3)
+            .any(|w| w[0] == "--symlink" && w[1] == src && w[2] == dest)
+    }
+
     fn prepend_path(dir: &Path) -> std::ffi::OsString {
         std::env::var_os("PATH").map_or_else(
             || dir.as_os_str().to_os_string(),
@@ -4169,11 +6900,212 @@ mod tests {
         )
         .unwrap();
 
-        assert!(has_ro_bind(&args, &home.join(".local/bin/agent")));
+        assert!(has_symlink(
+            &args,
+            &home.join(".local/share/agent/versions/1.0"),
+            &home.join(".local/bin/agent")
+        ));
         assert!(has_ro_bind(
             &args,
             &home.join(".local/share/agent/versions")
         ));
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn command_binary_skips_paths_exposed_by_home_bind() {
+        // codex standalone installer: `~/.codex` is already bound, and its
+        // `current` symlink is absolute. A ro-bind through it made bwrap
+        // abort with "Can't mkdir .../current/bin".
+        let _lock = ENV_LOCK.lock().unwrap();
+        let home = std::env::temp_dir().join(format!(
+            "ai-jail-bwrap-cmd-home-dirlink-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let codex_dir = home.join(".codex");
+        let standalone = codex_dir.join("packages/standalone");
+        let release_bin = standalone.join("releases/0.1/bin");
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&release_bin).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let target = release_bin.join("codex");
+        std::fs::write(&target, "#!/bin/sh\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            &target,
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let current = standalone.join("current");
+        std::os::unix::fs::symlink(standalone.join("releases/0.1"), &current)
+            .unwrap();
+        let launcher = bin.join("codex");
+        std::os::unix::fs::symlink(current.join("bin/codex"), &launcher)
+            .unwrap();
+        let _home = EnvVarGuard::set("HOME", &home);
+        let _path = EnvVarGuard::set("PATH", prepend_path(&bin));
+        let config = Config {
+            command: vec!["codex".into()],
+            private_home: Some(true),
+            ..minimal_test_config()
+        };
+        let home_mounts = vec![
+            Mount::Tmpfs { dest: home.clone() },
+            Mount::Bind {
+                src: codex_dir.clone(),
+                dest: codex_dir.clone(),
+            },
+        ];
+
+        let mounts =
+            discover_command_binary(&config, true, &[&home_mounts, &[]], false);
+
+        let dests: Vec<&Path> = mounts.iter().map(Mount::dest).collect();
+        assert_eq!(dests, vec![launcher.as_path()]);
+
+        // When `current` leaves the bound directory, the release is bound
+        // at its real path, which the exposed symlink then resolves to.
+        let outside = home.join("opt/codex-0.1");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::rename(release_bin.parent().unwrap(), &outside).unwrap();
+        std::fs::remove_file(&current).unwrap();
+        std::os::unix::fs::symlink(&outside, &current).unwrap();
+        let mounts =
+            discover_command_binary(&config, true, &[&home_mounts, &[]], false);
+        let real_bin = outside.join("bin");
+        let dests: Vec<&Path> = mounts.iter().map(Mount::dest).collect();
+        assert_eq!(dests, vec![launcher.as_path(), real_bin.as_path()]);
+        assert!(matches!(
+            &mounts[1],
+            Mount::RoBind { src, .. } if *src == real_bin
+        ));
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn private_home_skips_command_paths_under_bound_dir() {
+        // Regression for #138: with ai-memory and the Claude installer
+        // symlink both in ~/.local/bin, binding `~/.local/bin/claude` after
+        // the whole dir made bwrap follow a dangling symlink and abort.
+        let _lock = ENV_LOCK.lock().unwrap();
+        let home = std::env::temp_dir().join(format!(
+            "ai-jail-bwrap-cmd-home-nested-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let bin = home.join(".local/bin");
+        let versions = home.join(".local/share/claude/versions");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&versions).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        for exe in [versions.join("1.0"), bin.join("ai-memory")] {
+            std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(
+                &exe,
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        std::os::unix::fs::symlink(versions.join("1.0"), bin.join("claude"))
+            .unwrap();
+        let _home = EnvVarGuard::set("HOME", &home);
+        let _path = EnvVarGuard::set("PATH", prepend_path(&bin));
+
+        let config = Config {
+            command: vec!["ai-memory".into(), "run".into(), "claude".into()],
+            private_home: Some(true),
+            ..minimal_test_config()
+        };
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+        let args = build_dry_run_args(
+            &config,
+            &home.join("project"),
+            guard.hosts_mount(),
+            guard.resolv_mount(),
+            guard.empty_path(),
+            false,
+        )
+        .unwrap();
+
+        assert!(has_ro_bind(&args, &bin));
+        assert!(has_ro_bind(&args, &versions));
+        assert!(!has_ro_bind(&args, &bin.join("claude")));
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn private_home_preserves_command_symlink_chain() {
+        // Regression (prime-agent): --ro-bind flattened the symlink hops,
+        // so bun's app-root heuristic (dirname of the invoked exe) resolved
+        // next to the launcher and crashed with ENOENT package.json.
+        // The chain launcher -> mid -> release must keep its symlinks, with
+        // only the terminal release dir as a read-only bind.
+        let _lock = ENV_LOCK.lock().unwrap();
+        let home = std::env::temp_dir()
+            .join(format!("ai-jail-bwrap-cmd-chain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let release = home.join(".local/share/prime-agent/releases/0.9.8");
+        std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+        std::fs::create_dir_all(home.join(".local/share/prime-agent/bin"))
+            .unwrap();
+        std::fs::create_dir_all(&release).unwrap();
+        std::fs::write(release.join("prime-agent"), "#!/bin/sh\n").unwrap();
+        std::fs::write(release.join("package.json"), "{}\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            release.join("prime-agent"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../share/prime-agent/bin/prime-agent",
+            home.join(".local/bin/prime-agent"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../releases/0.9.8/prime-agent",
+            home.join(".local/share/prime-agent/bin/prime-agent"),
+        )
+        .unwrap();
+        let _home = EnvVarGuard::set("HOME", &home);
+        let _path =
+            EnvVarGuard::set("PATH", prepend_path(&home.join(".local/bin")));
+
+        let config = Config {
+            command: vec!["prime-agent".into()],
+            private_home: Some(true),
+            ..minimal_test_config()
+        };
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+        let args = build_dry_run_args(
+            &config,
+            &home.join("project"),
+            guard.hosts_mount(),
+            guard.resolv_mount(),
+            guard.empty_path(),
+            false,
+        )
+        .unwrap();
+
+        // Both hops keep their relative target text verbatim.
+        assert!(has_symlink(
+            &args,
+            Path::new("../share/prime-agent/bin/prime-agent"),
+            &home.join(".local/bin/prime-agent")
+        ));
+        assert!(has_symlink(
+            &args,
+            Path::new("../releases/0.9.8/prime-agent"),
+            &home.join(".local/share/prime-agent/bin/prime-agent")
+        ));
+        // Only the terminal release dir is a read-only bind.
+        assert!(has_ro_bind(&args, &release));
 
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -4301,9 +7233,34 @@ mod tests {
     }
 
     #[test]
+    fn dry_run_masks_user_supplied_env_values() {
+        let args: Vec<String> = [
+            "/usr/bin/bwrap",
+            "--clearenv",
+            "--setenv",
+            "PATH",
+            "/usr/local/bin:/usr/bin",
+            "--setenv",
+            "API_TOKEN",
+            "s3cr3t-value",
+            "--",
+            "/bin/bash",
+        ]
+        .iter()
+        .map(|value| (*value).to_string())
+        .collect();
+        let output =
+            format_dry_run_args_redacting(&args, &["API_TOKEN".to_string()]);
+        assert!(output.contains("API_TOKEN <redacted>"), "{output}");
+        assert!(!output.contains("s3cr3t-value"), "{output}");
+        // Values the sandbox derives (the inherited PATH) stay visible.
+        assert!(output.contains("/usr/local/bin:/usr/bin"), "{output}");
+    }
+
+    #[test]
     fn format_dry_run_empty() {
         let args: Vec<String> = vec![];
-        let output = format_dry_run_args(&args);
+        let output = format_dry_run_args_redacting(&args, &[]);
         assert!(output.is_empty());
     }
 
@@ -4649,19 +7606,29 @@ mod tests {
 
     #[test]
     fn overlay_storage_name_sanitizes_path() {
-        assert_eq!(
-            overlay_storage_name(Path::new("/home/u/.claude")),
-            "home_u_.claude"
-        );
-        assert_eq!(overlay_storage_name(Path::new("/a b/c@d")), "a_b_c_d");
+        // Readable sanitized prefix, then a `-<16 hex>` collision-resistant
+        // suffix hashed from the canonical destination.
+        let name = overlay_storage_name(Path::new("/home/u/.claude"));
+        assert!(name.starts_with("home_u_.claude-"), "got: {name}");
+        let (prefix, hash) = name.rsplit_once('-').unwrap();
+        assert_eq!(prefix, "home_u_.claude");
+        assert_eq!(hash.len(), 16);
+        assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
+
+        let name2 = overlay_storage_name(Path::new("/a b/c@d"));
+        assert!(name2.starts_with("a_b_c_d-"), "got: {name2}");
     }
 
     #[test]
     fn overlay_mounts_creates_layers_and_hide() {
         let (project, source) = overlay_test_dirs("create");
-        let (mounts, hide) =
-            overlay_mounts(std::slice::from_ref(&source), &project, false)
-                .unwrap();
+        let (mounts, hide) = overlay_mounts(
+            std::slice::from_ref(&source),
+            &project,
+            true,
+            false,
+        )
+        .unwrap();
 
         assert_eq!(mounts.len(), 1);
         match &mounts[0] {
@@ -4696,27 +7663,42 @@ mod tests {
     }
 
     #[test]
-    fn overlay_mounts_skips_overlapping() {
+    fn overlay_mounts_overlapping_fails_closed() {
+        // Fail closed: an overlapping destination must abort the launch, not
+        // silently drop one overlay and leave its original writable.
         let (project, source) = overlay_test_dirs("overlap");
         let child = source.join("sub");
         std::fs::create_dir_all(&child).unwrap();
-        // child overlaps source → only the first (source) is accepted.
         let maps = vec![source.clone(), child];
-        let (mounts, _hide) = overlay_mounts(&maps, &project, false).unwrap();
-        assert_eq!(mounts.len(), 1);
+        let err = overlay_mounts(&maps, &project, true, false).unwrap_err();
+        assert!(err.contains("overlaps"), "got: {err}");
         let _ = std::fs::remove_dir_all(project.parent().unwrap());
     }
 
     #[test]
-    fn overlay_mounts_skips_missing_source() {
+    fn overlay_mounts_missing_source_fails_closed() {
+        // Fail closed: a missing overlay source must abort, not degrade to the
+        // writable original.
         let (project, _source) = overlay_test_dirs("missing");
         let missing = project.join("does-not-exist");
-        let (mounts, hide) =
-            overlay_mounts(std::slice::from_ref(&missing), &project, false)
-                .unwrap();
-        assert!(mounts.is_empty());
-        assert!(hide.is_empty());
+        let err = overlay_mounts(
+            std::slice::from_ref(&missing),
+            &project,
+            true,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("not found"), "got: {err}");
         let _ = std::fs::remove_dir_all(project.parent().unwrap());
+    }
+
+    #[test]
+    fn overlay_storage_name_distinguishes_colliding_prefixes() {
+        // `/a/b` and `/a_b` sanitize to the same prefix; the hash suffix must
+        // keep their storage directories distinct.
+        let a = overlay_storage_name(Path::new("/a/b"));
+        let b = overlay_storage_name(Path::new("/a_b"));
+        assert_ne!(a, b, "distinct destinations must not share storage");
     }
 
     #[test]
@@ -4727,11 +7709,46 @@ mod tests {
         std::os::unix::fs::symlink(&outside, project.join(OVERLAY_STORAGE_DIR))
             .unwrap();
 
-        let err =
-            overlay_mounts(std::slice::from_ref(&source), &project, false)
-                .unwrap_err();
+        let err = overlay_mounts(
+            std::slice::from_ref(&source),
+            &project,
+            true,
+            false,
+        )
+        .unwrap_err();
         assert!(err.contains("storage root"));
         assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+
+        let _ = std::fs::remove_dir_all(project.parent().unwrap());
+    }
+
+    #[test]
+    fn dry_run_does_not_create_overlay_storage() {
+        let (project, source) = overlay_test_dirs("dry-run");
+        let mut config = minimal_test_config();
+        config.overlay_maps = vec![source.clone()];
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+
+        let output = dry_run(
+            &guard,
+            &config,
+            &project,
+            false,
+            None,
+            &crate::sandbox::BridgeSockets::default(),
+            false,
+        )
+        .unwrap();
+
+        assert!(
+            output.contains("--overlay-src"),
+            "dry run should still show the overlay: {output}"
+        );
+        assert!(
+            !project.join(OVERLAY_STORAGE_DIR).exists(),
+            "dry run must not create overlay storage in the project"
+        );
 
         let _ = std::fs::remove_dir_all(project.parent().unwrap());
     }
@@ -4993,12 +8010,115 @@ mod tests {
     }
 
     #[test]
+    fn lockdown_with_network_still_unshares_net() {
+        // C2 regression: lockdown is the maximum-isolation posture, so even a
+        // contradictory --network must not leave the net namespace shared.
+        let mut config = minimal_test_config();
+        config.lockdown = Some(true);
+        config.network = Some(true);
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+        let project = PathBuf::from("/home/user/project");
+
+        let args = build_dry_run_args(
+            &config,
+            &project,
+            guard.hosts_mount(),
+            guard.resolv_mount(),
+            guard.empty_path(),
+            false,
+        )
+        .unwrap();
+
+        assert!(
+            args.contains(&"--unshare-net".to_string()),
+            "lockdown must isolate the net namespace even with --network"
+        );
+    }
+
+    #[test]
+    fn bwrap_args_blob_is_nul_separated() {
+        let blob = bwrap_args_blob(&[
+            "--setenv".into(),
+            "TOKEN".into(),
+            "s3cr3t".into(),
+            "--".into(),
+            "bash".into(),
+        ]);
+        assert_eq!(blob, b"--setenv\0TOKEN\0s3cr3t\0--\0bash\0");
+        // Round-trips back to the original argument vector.
+        let parsed: Vec<&str> = blob
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| std::str::from_utf8(s).unwrap())
+            .collect();
+        assert_eq!(parsed, ["--setenv", "TOKEN", "s3cr3t", "--", "bash"]);
+    }
+
+    #[test]
+    fn build_keeps_env_values_off_bwrap_argv() {
+        // #147 regression: the only args on bwrap's real argv are
+        // `--args <fd>`; every --setenv pair (incl. secret --env values)
+        // travels through the inherited memfd, never /proc/<pid>/cmdline.
+        if bwrap_binary_path().is_err() {
+            return; // needs a real bwrap binary (CI/host, not inside the jail)
+        }
+        let _lock = ENV_LOCK.lock().unwrap();
+        let home = std::env::temp_dir()
+            .join(format!("ai-jail-argsfd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let _h = EnvVarGuard::set("HOME", &home);
+
+        let mut config = minimal_test_config();
+        config.command = vec!["bash".into()];
+        config.env_pass = vec!["SECRET_TOKEN=hunter2".into()];
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+        let project = PathBuf::from("/home/user/project");
+
+        let cmd = build(
+            &guard,
+            &config,
+            &project,
+            false,
+            true,
+            None,
+            &crate::sandbox::BridgeSockets::default(),
+            None,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let argv: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+
+        // bwrap options (incl. every --setenv) travel through the fd; only
+        // `--args <fd>` and the `--`-separated command are on the real argv.
+        assert_eq!(argv.first().map(String::as_str), Some("--args"));
+        assert!(
+            argv.iter().any(|a| a == "--"),
+            "command separator must be on argv: {argv:?}"
+        );
+        assert!(
+            !argv.iter().any(|a| a == "--setenv"),
+            "no --setenv on bwrap argv: {argv:?}"
+        );
+        assert!(
+            !argv.iter().any(|a| a.contains("hunter2")),
+            "secret value must not appear on bwrap argv: {argv:?}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn lockdown_wrapper_forwards_allowed_ports() {
         let mut config = minimal_test_config();
         config.lockdown = Some(true);
         config.allow_tcp_ports = vec![32000, 8080];
 
-        let wrapper_args = landlock_wrapper_args(&config, &[], false);
+        let wrapper_args = landlock_wrapper_args(&config, &[], false, None);
         let port_args: Vec<_> = wrapper_args
             .windows(2)
             .filter(|w| w[0] == "--allow-tcp-port")
@@ -5119,11 +8239,111 @@ mod tests {
         config.rw_maps = vec![PathBuf::from("/tmp/browser-rw")];
         config.ro_maps = vec![PathBuf::from("/tmp/browser-ro")];
 
-        let wrapper_args = landlock_wrapper_args(&config, &[], false);
+        let wrapper_args = landlock_wrapper_args(&config, &[], false, None);
 
         assert!(!wrapper_args.contains(&"--rw-map".into()));
         assert!(!wrapper_args.contains(&"--map".into()));
         assert!(wrapper_args.contains(&"--browser=hard".into()));
+    }
+
+    #[test]
+    fn landlock_wrapper_forwards_kvm() {
+        // The inner wrapper rebuilds its config from forwarded flags, so
+        // its Landlock /dev/kvm rule only exists if --kvm reaches it.
+        let wrapper_args =
+            landlock_wrapper_args(&minimal_test_config(), &[], false, None);
+        assert!(wrapper_args.contains(&"--no-kvm".into()));
+        assert!(!wrapper_args.contains(&"--kvm".into()));
+
+        let config = Config {
+            kvm: Some(true),
+            ..minimal_test_config()
+        };
+        let wrapper_args = landlock_wrapper_args(&config, &[], false, None);
+        assert!(wrapper_args.contains(&"--kvm".into()));
+        assert!(!wrapper_args.contains(&"--no-kvm".into()));
+    }
+
+    #[test]
+    fn teardown_report_forces_the_wrapper() {
+        // Every restriction control off, network off, no bridges: the
+        // wrapper is only there for the teardown report.
+        let config = Config {
+            no_landlock: Some(true),
+            no_seccomp: Some(true),
+            no_rlimits: Some(true),
+            network: Some(false),
+            ..minimal_test_config()
+        };
+        assert_eq!(resolve_landlock_wrapper(&config, false), Ok(None));
+        assert!(matches!(
+            resolve_landlock_wrapper(&config, true),
+            Ok(Some(_))
+        ));
+    }
+
+    #[test]
+    fn build_puts_the_teardown_report_fd_on_the_wrapper_argv() {
+        // The wrapper's arguments stay on bwrap's real argv, after `--`
+        // (only bwrap OPTIONS go through the --args memfd).
+        let config = Config {
+            no_landlock: Some(true),
+            no_seccomp: Some(true),
+            no_rlimits: Some(true),
+            network: Some(false),
+            ..minimal_test_config()
+        };
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+        let project = PathBuf::from("/home/user/project");
+        let argv = |fd| -> Vec<String> {
+            build(
+                &guard,
+                &config,
+                &project,
+                false,
+                true,
+                None,
+                &crate::sandbox::BridgeSockets::default(),
+                fd,
+                &mut Vec::new(),
+            )
+            .unwrap()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+        };
+        let with = argv(Some(23));
+        let end = with.iter().position(|a| a == "--").unwrap();
+        let after = &with[end..];
+        assert!(after.contains(&"--landlock-exec".to_string()), "{with:?}");
+        assert!(
+            after
+                .windows(2)
+                .any(|w| w[0] == "--teardown-report-fd" && w[1] == "23"),
+            "{with:?}"
+        );
+        assert!(!argv(None).contains(&"--teardown-report-fd".to_string()));
+    }
+
+    #[test]
+    fn landlock_wrapper_forwards_the_teardown_report_fd() {
+        let config = minimal_test_config();
+        let without = landlock_wrapper_args(&config, &[], false, None);
+        assert!(!without.contains(&"--teardown-report-fd".into()));
+
+        let with =
+            landlock_wrapper_args(&config, &[], false, Some("17".into()));
+        let at = with
+            .windows(2)
+            .position(|w| w[0] == "--teardown-report-fd" && w[1] == "17")
+            .expect("the fd flag and its number are adjacent");
+        // The wrapper's parser accepts it only after --landlock-exec, and
+        // everything after `--` is the command.
+        let exec_at = with.iter().position(|a| a == "--landlock-exec");
+        let end_at = with.iter().position(|a| a == "--");
+        assert!(exec_at.is_some_and(|e| e < at), "{with:?}");
+        assert!(end_at.is_some_and(|e| at < e), "{with:?}");
     }
 
     #[test]
@@ -5196,13 +8416,14 @@ mod tests {
     }
 
     #[test]
-    fn kimi_code_home_dir_is_writable_only_for_kimi_commands() {
+    fn kimi_home_dir_is_writable_only_for_kimi_commands() {
         let _lock = ENV_LOCK.lock().unwrap();
         let home = std::env::temp_dir()
-            .join(format!("ai-jail-kimi-code-home-{}", std::process::id()));
+            .join(format!("ai-jail-kimi-home-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        let kimi_code = home.join(".kimi-code");
-        std::fs::create_dir_all(kimi_code.join("sessions")).unwrap();
+        // kimi-cli's real state dir is ~/.kimi (credentials, config.toml).
+        let kimi_dir = home.join(".kimi");
+        std::fs::create_dir_all(kimi_dir.join("sessions")).unwrap();
 
         let _home = EnvVarGuard::set("HOME", &home);
         let mut kimi = minimal_test_config();
@@ -5214,9 +8435,9 @@ mod tests {
         assert!(
             mounts.iter().any(|m| matches!(
                 m,
-                Mount::Bind { src, dest } if src == &kimi_code && dest == &kimi_code
+                Mount::Bind { src, dest } if src == &kimi_dir && dest == &kimi_dir
             )),
-            "~/.kimi-code must be mounted read-write so kimi can write sessions and logs"
+            "~/.kimi must be mounted read-write so kimi can read its credentials and write sessions"
         );
 
         // Without the agent_state opt-in the state dir stays hidden.
@@ -5225,7 +8446,7 @@ mod tests {
             discover_home_dotfiles_full(&gated, false, &[], false, false);
         assert!(!mounts.iter().any(|m| matches!(
             m,
-            Mount::Bind { src, dest } if src == &kimi_code && dest == &kimi_code
+            Mount::Bind { src, dest } if src == &kimi_dir && dest == &kimi_dir
         )));
 
         let mut non_kimi = minimal_test_config();
@@ -5235,8 +8456,62 @@ mod tests {
             discover_home_dotfiles_full(&non_kimi, false, &[], false, false);
         assert!(!mounts.iter().any(|m| matches!(
             m,
-            Mount::Bind { src, dest } if src == &kimi_code && dest == &kimi_code
+            Mount::Bind { src, dest } if src == &kimi_dir && dest == &kimi_dir
         )));
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn kiro_cli_state_is_mounted_under_private_home() {
+        // Regression: #73 put .kiro in DOTDIR_RW and kiro-cli in
+        // LOCAL_SHARE_RW, but both only apply without private home, so
+        // once private home became the default `ai-jail kiro-cli` started
+        // logged out (its login is ~/.local/share/kiro-cli/data.sqlite3).
+        let _lock = ENV_LOCK.lock().unwrap();
+        let home = std::env::temp_dir()
+            .join(format!("ai-jail-kiro-state-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let kiro_dir = home.join(".kiro");
+        let kiro_data = home.join(".local/share/kiro-cli");
+        std::fs::create_dir_all(kiro_dir.join("sessions")).unwrap();
+        std::fs::create_dir_all(&kiro_data).unwrap();
+        let mounted = |mounts: &[Mount], path: &Path| {
+            mounts.iter().any(|m| {
+                matches!(m, Mount::Bind { src, dest } if src == path && dest == path)
+            })
+        };
+
+        let _home = EnvVarGuard::set("HOME", &home);
+        let mut kiro = minimal_test_config();
+        kiro.command = vec!["kiro-cli".into()];
+        kiro.agent_state = Some(true);
+        let mounts =
+            discover_home_dotfiles_full(&kiro, true, &[], false, false);
+        assert!(
+            mounted(&mounts, &kiro_dir),
+            "~/.kiro must be mounted read-write under private home"
+        );
+        assert!(
+            mounted(&mounts, &kiro_data),
+            "kiro-cli's login lives in ~/.local/share/kiro-cli; without it the agent starts logged out"
+        );
+
+        // With agent state off (--no-agent-state), or for another agent,
+        // both stay hidden.
+        let mut gated = minimal_test_config();
+        gated.command = vec!["kiro-cli".into()];
+        gated.agent_state = Some(false);
+        let mounts =
+            discover_home_dotfiles_full(&gated, true, &[], false, false);
+        assert!(!mounted(&mounts, &kiro_dir) && !mounted(&mounts, &kiro_data));
+
+        let mut other = minimal_test_config();
+        other.command = vec!["claude".into()];
+        other.agent_state = Some(true);
+        let mounts =
+            discover_home_dotfiles_full(&other, true, &[], false, false);
+        assert!(!mounted(&mounts, &kiro_dir) && !mounted(&mounts, &kiro_data));
 
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -5256,10 +8531,31 @@ mod tests {
 
         let _home = EnvVarGuard::set("HOME", &home);
 
-        // Project command without opt-in: no ~/.claude or
-        // ~/.claude.json mounts.
+        // Default (agent-state on): ~/.claude and ~/.claude.json are mounted rw
+        // so the harness starts pre-authenticated.
         let mut config = minimal_test_config();
         config.command = vec!["claude".into()];
+        let mounts =
+            discover_home_dotfiles_full(&config, true, &[], false, false);
+        assert!(
+            mounts.iter().any(|m| matches!(
+                m,
+                Mount::Bind { src, dest }
+                    if src == &claude_dir && dest == &claude_dir
+            )),
+            "~/.claude is mounted by default (agent_state on)"
+        );
+        assert!(
+            mounts.iter().any(|m| matches!(
+                m,
+                Mount::Bind { src, dest }
+                    if src == &claude_json && dest == &claude_json
+            )),
+            "~/.claude.json is mounted by default (agent_state on)"
+        );
+
+        // Opt out with --no-agent-state: state dir and file stay hidden.
+        config.agent_state = Some(false);
         let mounts =
             discover_home_dotfiles_full(&config, true, &[], false, false);
         assert!(
@@ -5268,7 +8564,7 @@ mod tests {
                 Mount::Bind { src, dest }
                     if src == &claude_dir && dest == &claude_dir
             )),
-            "~/.claude must stay hidden without agent_state opt-in"
+            "~/.claude hidden with --no-agent-state"
         );
         assert!(
             !mounts.iter().any(|m| matches!(
@@ -5276,21 +8572,8 @@ mod tests {
                 Mount::Bind { src, dest }
                     if src == &claude_json && dest == &claude_json
             )),
-            "~/.claude.json must stay hidden without agent_state opt-in"
+            "~/.claude.json hidden with --no-agent-state"
         );
-
-        // With opt-in: state dir and state file are mounted rw.
-        config.agent_state = Some(true);
-        let mounts =
-            discover_home_dotfiles_full(&config, true, &[], false, false);
-        assert!(mounts.iter().any(|m| matches!(
-            m,
-            Mount::Bind { src, dest } if src == &claude_dir && dest == &claude_dir
-        )));
-        assert!(mounts.iter().any(|m| matches!(
-            m,
-            Mount::Bind { src, dest } if src == &claude_json && dest == &claude_json
-        )));
 
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -5378,9 +8661,12 @@ mod tests {
             ("claude", &[".claude"]),
             ("codex", &[".codex"]),
             ("opencode", &[".config/opencode", ".local/share/opencode"]),
-            ("crush", &[".crush"]),
-            ("kimi", &[".kimi-code"]),
+            ("crush", &[".crush", ".config/crush", ".local/share/crush"]),
+            ("kimi", &[".kimi", ".kimi-code"]),
             ("gemini", &[".gemini"]),
+            ("antigravity", &[".gemini"]),
+            ("agy", &[".gemini"]),
+            ("antigravity-cli", &[".gemini"]),
             ("grok", &[".grok"]),
             // jcode keeps credentials in ~/.jcode/auth.json and reads
             // provider env files from ~/.config/jcode on Linux, so both
@@ -5390,16 +8676,349 @@ mod tests {
             ("aider", &[".aider"]),
             ("soulforge", &[".soulforge"]),
             ("omp", &[".omp"]),
+            ("kiro-cli", &[".kiro", ".local/share/kiro-cli"]),
+            // Only .prime/agent, never the whole ~/.prime: sibling
+            // config.json holds the prime CLI's API key.
+            ("prime-agent", &[".prime/agent"]),
         ];
         for (command, expected) in cases {
             let mut config = minimal_test_config();
             config.command = vec![(*command).into()];
             assert_eq!(
-                command_state_paths(&config),
+                command_state_paths(&config)
+                    .iter()
+                    .map(|state| state.authority.relative)
+                    .collect::<Vec<_>>(),
                 *expected,
                 "state mapping mismatch for {command}"
             );
         }
+    }
+
+    #[test]
+    fn explicit_multiple_harnesses_mount_each_state_root() {
+        let mut config = minimal_test_config();
+        config.command = vec!["ai-memory".into(), "run".into()];
+        config.runtime_harnesses = vec!["claude".into(), "codex".into()];
+        let paths = command_state_paths(&config)
+            .iter()
+            .map(|state| state.authority.relative)
+            .collect::<Vec<_>>();
+        assert!(paths.contains(&".claude"));
+        assert!(paths.contains(&".codex"));
+    }
+
+    #[test]
+    fn devin_state_mounts_rw_and_installation_ro_are_forwarded() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir()
+            .join(format!("ai-jail-devin-state-mounts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let data_home = root.join("xdg-data");
+        let config_home = root.join("xdg-config");
+        let data_state = data_home.join("devin");
+        let config_state = config_home.join("devin");
+        let installation = data_state.join("cli/_versions");
+        std::fs::create_dir_all(installation.join("3000.11.3")).unwrap();
+        std::fs::create_dir_all(&config_state).unwrap();
+        std::os::unix::fs::symlink("3000.11.3", installation.join("current"))
+            .unwrap();
+
+        let _home = EnvVarGuard::set("HOME", &home);
+        let _data = EnvVarGuard::set("XDG_DATA_HOME", &data_home);
+        let _config = EnvVarGuard::set("XDG_CONFIG_HOME", &config_home);
+        let mut config = minimal_test_config();
+        config.command = vec!["devin".into()];
+
+        let mounts = discover_devin_state_mounts(
+            &config,
+            &[],
+            Path::new("/unrelated"),
+            false,
+        );
+        assert_eq!(mounts.len(), 4);
+        assert!(matches!(
+            &mounts[0],
+            Mount::Bind { src, dest }
+                if src == &data_state && dest == &data_state
+        ));
+        assert!(matches!(
+            &mounts[1],
+            Mount::Bind { src, dest }
+                if src == &config_state && dest == &config_state
+        ));
+        assert!(matches!(
+            &mounts[3],
+            Mount::RoBind { src, dest }
+                if src == &installation && dest == &installation
+        ));
+
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let guard = SandboxGuard::test_with_hosts(root.join("hosts"));
+        let args = build_dry_run_args(
+            &config,
+            &project,
+            guard.hosts_mount(),
+            guard.resolv_mount(),
+            guard.empty_path(),
+            false,
+        )
+        .unwrap();
+        let data_rw = data_state.display().to_string();
+        let install_ro = installation.display().to_string();
+        let rw_index = args
+            .windows(3)
+            .position(|w| {
+                w[0] == "--bind" && w[1] == data_rw && w[2] == data_rw
+            })
+            .expect("Devin data root should be mounted read-write");
+        let ro_index = args
+            .windows(3)
+            .position(|w| {
+                w[0] == "--ro-bind" && w[1] == install_ro && w[2] == install_ro
+            })
+            .expect("Devin installation should be remounted read-only");
+        assert!(rw_index < ro_index, "installation RO bind must win");
+        assert!(
+            args.windows(2)
+                .any(|w| { w[0] == "--landlock-rw-path" && w[1] == data_rw })
+        );
+        assert!(
+            args.windows(2).any(|w| {
+                w[0] == "--landlock-ro-path" && w[1] == install_ro
+            })
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn devin_state_mounts_respect_opt_out_lockdown_and_browser_mode() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir()
+            .join(format!("ai-jail-devin-state-gates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let data_home = root.join("xdg-data");
+        let config_home = root.join("xdg-config");
+        let state = data_home.join("devin");
+        std::fs::create_dir_all(state.join("cli/_versions")).unwrap();
+        std::fs::create_dir_all(config_home.join("devin")).unwrap();
+
+        let _home = EnvVarGuard::set("HOME", &home);
+        let _data = EnvVarGuard::set("XDG_DATA_HOME", &data_home);
+        let _config = EnvVarGuard::set("XDG_CONFIG_HOME", &config_home);
+        let mut config = minimal_test_config();
+        config.command = vec!["devin".into()];
+
+        assert!(
+            !discover_devin_state_mounts(
+                &config,
+                &[],
+                Path::new("/unrelated"),
+                false
+            )
+            .is_empty()
+        );
+        config.agent_state = Some(false);
+        assert!(
+            discover_devin_state_mounts(
+                &config,
+                &[],
+                Path::new("/unrelated"),
+                false
+            )
+            .is_empty()
+        );
+        config.private_home = Some(false);
+        // An external XDG root is not exposed merely to protect it.
+        assert!(
+            discover_devin_state_mounts(
+                &config,
+                &[],
+                Path::new("/unrelated"),
+                false
+            )
+            .is_empty()
+        );
+        // Already-visible home state remains protected without RW grants.
+        let home_mounts = vec![Mount::RoBind {
+            src: data_home.clone(),
+            dest: data_home.clone(),
+        }];
+        let mounts = discover_devin_state_mounts(
+            &config,
+            &home_mounts,
+            Path::new("/unrelated"),
+            false,
+        );
+        assert_eq!(mounts.len(), 2);
+        assert!(
+            mounts
+                .iter()
+                .all(|mount| matches!(mount, Mount::RoBind { .. }))
+        );
+        config.private_home = None;
+        config.agent_state = None;
+        config.lockdown = Some(true);
+        assert!(
+            discover_devin_state_mounts(
+                &config,
+                &[],
+                Path::new("/unrelated"),
+                false
+            )
+            .is_empty()
+        );
+        config.lockdown = None;
+        config.browser_profile = Some("soft".into());
+        assert!(
+            discover_devin_state_mounts(
+                &config,
+                &[],
+                Path::new("/unrelated"),
+                false
+            )
+            .is_empty()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        config.browser_profile = None;
+        assert!(
+            discover_devin_state_mounts(
+                &config,
+                &[],
+                Path::new("/unrelated"),
+                false
+            )
+            .is_empty()
+        );
+        assert!(!state.exists(), "missing state must not be created");
+        assert!(
+            !config_home.join("devin").exists(),
+            "missing config must not be created"
+        );
+    }
+
+    #[test]
+    fn devin_state_skips_writable_data_root_when_versions_is_symlink() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "ai-jail-devin-versions-symlink-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let data_home = root.join("xdg-data");
+        let config_home = root.join("xdg-config");
+        let data_state = data_home.join("devin");
+        let config_state = config_home.join("devin");
+        let cli = data_state.join("cli");
+        let installation = cli.join("_versions");
+        let external_versions = root.join("versions");
+        std::fs::create_dir_all(&cli).unwrap();
+        std::fs::create_dir_all(&config_state).unwrap();
+        std::fs::create_dir_all(external_versions.join("3000.11.3")).unwrap();
+        std::os::unix::fs::symlink(&external_versions, &installation).unwrap();
+
+        let _home = EnvVarGuard::set("HOME", &home);
+        let _data = EnvVarGuard::set("XDG_DATA_HOME", &data_home);
+        let _config = EnvVarGuard::set("XDG_CONFIG_HOME", &config_home);
+        let mut config = minimal_test_config();
+        config.command = vec!["devin".into()];
+        config.private_home = Some(false);
+
+        let mounts = discover_devin_state_mounts(
+            &config,
+            &[],
+            Path::new("/unrelated"),
+            false,
+        );
+        assert_eq!(mounts.len(), 2);
+        assert!(matches!(
+            &mounts[1],
+            Mount::Bind { src, dest }
+                if src == &config_state && dest == &config_state
+        ));
+        assert!(!mounts.iter().any(|mount| matches!(
+            mount,
+            Mount::Bind { src, .. } if src == &data_state
+        )));
+        assert!(!mounts.iter().any(|mount| matches!(
+            mount,
+            Mount::RoBind { src, .. } if src == &installation
+        )));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn devin_state_inside_project_stays_after_project_and_before_masks() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "ai-jail-devin-project-state-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let project = root.join("project");
+        let data_home = project.join("xdg-data");
+        let data_state = data_home.join("devin");
+        let installation = data_state.join("cli/_versions");
+        std::fs::create_dir_all(installation.join("3000.11.3")).unwrap();
+
+        let _home = EnvVarGuard::set("HOME", &home);
+        let _data = EnvVarGuard::set("XDG_DATA_HOME", &data_home);
+        let missing_config = root.join("missing-config");
+        let _config_home =
+            EnvVarGuard::set("XDG_CONFIG_HOME", missing_config.as_os_str());
+        let mut config = minimal_test_config();
+        config.command = vec!["devin".into()];
+        config.mask = vec![data_state.clone()];
+
+        let guard = SandboxGuard::test_with_hosts(root.join("hosts"));
+        let args = build_dry_run_args(
+            &config,
+            &project,
+            guard.hosts_mount(),
+            guard.resolv_mount(),
+            guard.empty_path(),
+            false,
+        )
+        .unwrap();
+        let project_text = project.display().to_string();
+        let state_text = data_state.display().to_string();
+        let installation_text = installation.display().to_string();
+        let project_index = args
+            .windows(3)
+            .position(|w| {
+                w[0] == "--bind" && w[1] == project_text && w[2] == project_text
+            })
+            .expect("project should be bound");
+        let state_index = args
+            .windows(3)
+            .position(|w| {
+                w[0] == "--bind" && w[1] == state_text && w[2] == state_text
+            })
+            .expect("Devin state should be rebound after project");
+        let installation_index = args
+            .windows(3)
+            .position(|w| {
+                w[0] == "--ro-bind"
+                    && w[1] == installation_text
+                    && w[2] == installation_text
+            })
+            .expect("installation should remain read-only");
+        let mask_index = args
+            .windows(2)
+            .position(|w| w[0] == "--tmpfs" && w[1] == state_text)
+            .expect("mask should still cover the Devin state path");
+        assert!(project_index < state_index);
+        assert!(state_index < installation_index);
+        assert!(installation_index < mask_index);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     // ── Sandbox environment filtering ───────────────────────────
@@ -5425,6 +9044,16 @@ mod tests {
                 "DBUS_SESSION_BUS_ADDRESS".into(),
                 "unix:path=/run/user/1000/bus".into(),
             )],
+            docker_env: vec![
+                (
+                    "DOCKER_HOST".into(),
+                    "unix:///run/user/1000/podman/podman.sock".into(),
+                ),
+                (
+                    "CONTAINER_HOST".into(),
+                    "unix:///run/user/1000/podman/podman.sock".into(),
+                ),
+            ],
             ssh_env: vec![(
                 "SSH_AUTH_SOCK".into(),
                 "/run/user/1000/ssh".into(),
@@ -5451,6 +9080,8 @@ mod tests {
             "DISPLAY",
             "XAUTHORITY",
             "DBUS_SESSION_BUS_ADDRESS",
+            "DOCKER_HOST",
+            "CONTAINER_HOST",
             "SSH_AUTH_SOCK",
             "CLAUDE_CONFIG_DIR",
             "PS1",
@@ -5514,6 +9145,44 @@ mod tests {
             args.windows(3)
                 .any(|w| w[0] == "--setenv" && w[1] == "PATH")
         );
+    }
+
+    #[test]
+    fn env_args_sets_login_name_from_passwd_by_default() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _user = EnvVarGuard::set("USER", "not-the-passwd-name");
+        let _logname = EnvVarGuard::remove("LOGNAME");
+        let name = nix::unistd::User::from_uid(nix::unistd::getuid())
+            .unwrap()
+            .unwrap()
+            .name;
+
+        let args = env_args(false, &[]);
+        assert!(sets_env(&args, "USER", &name));
+        assert!(sets_env(&args, "LOGNAME", &name));
+        assert!(!sets_env(&args, "USER", "not-the-passwd-name"));
+    }
+
+    #[test]
+    fn env_args_login_name_yields_to_env_pass_and_inherit() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let args = env_args(false, &["USER=chosen".to_string()]);
+        let users: Vec<&String> = args
+            .windows(3)
+            .filter(|w| w[0] == "--setenv" && w[1] == "USER")
+            .map(|w| &w[2])
+            .collect();
+        assert_eq!(users, ["chosen"]);
+        assert!(
+            args.windows(3)
+                .any(|w| w[0] == "--setenv" && w[1] == "LOGNAME")
+        );
+
+        // --inherit-env recreates the host's own values explicitly because
+        // the outer bwrap process is launched with an empty environment.
+        let _user = EnvVarGuard::set("USER", "host-user");
+        let args = env_args(true, &[]);
+        assert!(sets_env(&args, "USER", "host-user"));
     }
 
     #[test]
@@ -5703,6 +9372,20 @@ mod tests {
     }
 
     #[test]
+    fn trusted_system_binary_only_resolves_system_dirs() {
+        // Ownership is environment-dependent (rootless containers and the
+        // Nix build sandbox see root as the overflow uid), so only check
+        // what holds everywhere; the trust rule itself is covered by the
+        // trusted_binary_metadata tests.
+        if let Some(sh) = trusted_system_binary("sh") {
+            assert!(sh.is_absolute());
+        }
+        assert!(trusted_system_binary("ai-jail-no-such-binary").is_none());
+        // A name is never a path: no escaping the trusted directories.
+        assert!(trusted_system_binary("../bin/sh").is_none());
+    }
+
+    #[test]
     fn multi_user_nix_store_layout_is_trusted() {
         // Regression for #114. A standard multi-user store is root:nixbld
         // mode 1775 — group-writable — and Nix builds run as a nixbld
@@ -5739,11 +9422,9 @@ mod tests {
         assert!(!nix_store_metadata_is_protected(0, 0o1777));
         assert!(!nix_store_metadata_is_protected(65534, 0o1777));
         assert!(!nix_store_metadata_is_protected(65534, 0o777));
-        // Read-only store owned by someone else is still fine.
-        assert!(nix_store_metadata_is_protected(1000, 0o555));
-        // Single-user store the invoking user can write: the
-        // non-root-owned relaxation must not apply, or anyone running
-        // as that user could drop in a fake bwrap.
+        // Non-root ownership is refused even when the current mode is
+        // read-only: the owner can chmod it and replace a trusted binary.
+        assert!(!nix_store_metadata_is_protected(1000, 0o555));
         assert!(!nix_store_metadata_is_protected(1000, 0o755));
         assert!(!nix_store_metadata_is_protected(1000, 0o775));
     }
@@ -6186,6 +9867,72 @@ nameserver 8.8.8.8
     }
 
     #[test]
+    fn missing_bwrap_still_says_install_it() {
+        let msg = bwrap_lookup_error(&[], None);
+        assert!(msg.starts_with("bwrap (bubblewrap) not found"), "{msg}");
+        assert!(msg.contains("Install it"), "{msg}");
+    }
+
+    #[test]
+    fn untrusted_binary_reason_names_the_failed_rule() {
+        assert_eq!(
+            untrusted_binary_reason(false, 0, 0o755, false, Some(65534)),
+            "not a regular file"
+        );
+        assert_eq!(
+            untrusted_binary_reason(true, 0, 0o644, false, Some(65534)),
+            "not executable (mode 0644)"
+        );
+        assert_eq!(
+            untrusted_binary_reason(true, 0, 0o775, false, Some(65534)),
+            "writable by group or others (mode 0775)"
+        );
+        assert_eq!(
+            untrusted_binary_reason(true, 1000, 0o755, true, Some(65534)),
+            "writable by group or others (mode 0755)"
+        );
+        assert_eq!(
+            untrusted_binary_reason(true, 1000, 0o755, false, Some(65534)),
+            "owned by uid 1000, not root"
+        );
+        let overflow =
+            untrusted_binary_reason(true, 65534, 0o755, false, Some(65534));
+        assert!(overflow.starts_with("owned by uid 65534 (the overflow uid)"));
+        assert!(overflow.contains("user namespace"));
+    }
+
+    #[test]
+    fn rejected_bwrap_is_reported_as_found() {
+        let tmp = std::env::temp_dir()
+            .join(format!("ai-jail-bwrap-found.{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let bwrap = tmp.join("bwrap");
+        std::fs::write(&bwrap, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(
+            &bwrap,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+
+        let mut rejected = Vec::new();
+        assert!(trusted_bwrap_candidate(&bwrap, &mut rejected).is_none());
+        // Seen twice (BWRAP_BIN and PATH), listed once.
+        assert!(trusted_bwrap_candidate(&bwrap, &mut rejected).is_none());
+        assert_eq!(rejected.len(), 1);
+        let line = &rejected[0].1;
+        assert!(
+            line.starts_with(&format!("{}: owned by uid", bwrap.display()))
+        );
+
+        let msg = bwrap_lookup_error(&rejected, None);
+        assert!(msg.contains("was found but failed"), "{msg}");
+        assert!(!msg.contains("Install it"), "{msg}");
+        assert!(msg.contains(line.as_str()), "{msg}");
+        let _ = std::fs::remove_file(&bwrap);
+        let _ = std::fs::remove_dir(&tmp);
+    }
+
+    #[test]
     fn bwrap_bin_env_override_invalid_path_is_not_selected() {
         let _env = ENV_LOCK.lock().unwrap();
         let _bwrap_bin =
@@ -6230,7 +9977,7 @@ nameserver 8.8.8.8
         });
         assert!(
             bind_pos.is_some(),
-            "--bind for claude_dir not found in argv: {args:?}"
+            "--bind for claude_dir not found in argv"
         );
 
         let setenv_pos = args.windows(3).position(|w| {
@@ -6240,8 +9987,7 @@ nameserver 8.8.8.8
         });
         assert!(
             setenv_pos.is_some(),
-            "--setenv CLAUDE_CONFIG_DIR not found in argv: \
-             {args:?}"
+            "--setenv CLAUDE_CONFIG_DIR not found in argv"
         );
 
         let _ = std::fs::remove_dir_all(&tmp_root);
@@ -6273,5 +10019,340 @@ nameserver 8.8.8.8
             "CLAUDE_CONFIG_DIR must not appear when \
              claude_dir is None"
         );
+    }
+
+    #[test]
+    fn mise_wrappers_lock_is_bound_writable_after_the_read_only_data_map() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir()
+            .join(format!("ai-jail-bwrap-mise-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("mise");
+        std::fs::create_dir_all(data.join("command-wrappers/bin")).unwrap();
+        let lock = data.join("command-wrappers/bin.lock");
+        std::fs::write(&lock, "").unwrap();
+        let _data = EnvVarGuard::set("MISE_DATA_DIR", &data);
+        let _xdg = EnvVarGuard::set("XDG_DATA_HOME", root.join("share"));
+        let own = root.join("share/ai-jail/cache/mise/command-wrappers.lock");
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+        let project = PathBuf::from("/home/user/project");
+        let args_for = |config: &Config| {
+            build_dry_run_args(
+                config,
+                &project,
+                guard.hosts_mount(),
+                guard.resolv_mount(),
+                guard.empty_path(),
+                false,
+            )
+            .unwrap()
+        };
+        let position = |args: &[String], flag: &str, a: &Path, b: &Path| {
+            let (a, b) = (a.display().to_string(), b.display().to_string());
+            args.windows(3)
+                .position(|w| w[0] == flag && w[1] == a && w[2] == b)
+        };
+
+        let mut config = minimal_test_config();
+        config.ro_maps = vec![data.clone()];
+        let args = args_for(&config);
+        let ro = position(&args, "--ro-bind", &data, &data)
+            .expect("the data dir is mapped read-only");
+        let rw = position(&args, "--bind", &own, &lock)
+            .expect("the lock is bound writable");
+        assert!(rw > ro, "the lock bind must follow the data map: {args:?}");
+        assert!(
+            args.windows(2).any(|w| w[0] == "--landlock-rw-path"
+                && w[1] == lock.display().to_string()),
+            "Landlock must let mise write the lock: {args:?}"
+        );
+
+        // Without a read-only map over it (mise not mapped), no bind.
+        config.ro_maps.clear();
+        assert_eq!(position(&args_for(&config), "--bind", &own, &lock), None);
+        // Without the host lock (no wrappers configured), no bind.
+        config.ro_maps = vec![data.clone()];
+        std::fs::remove_file(&lock).unwrap();
+        assert_eq!(position(&args_for(&config), "--bind", &own, &lock), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+// The limits the supervisor computes are the limits the in-sandbox
+// wrapper re-computes from its forwarded arguments.
+//
+// The wrapper builds its config as
+// `config::merge(&cli, Config::default())` from the arguments after
+// `--landlock-exec` (as `run_landlock_exec` does today), so feeding those
+// arguments back through `cli::parse_from` must give the same
+// `rlimits::effective()` (name, soft, hard) as the supervisor's config.
+#[cfg(test)]
+mod roundtrip_rlimits_tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::sandbox::rlimits;
+
+    fn base_config(pairs: &[(&str, &str)], no_rlimits: bool) -> Config {
+        Config {
+            command: vec!["bash".into()],
+            no_gpu: Some(true),
+            no_docker: Some(true),
+            no_display: Some(true),
+            no_mise: Some(true),
+            no_rlimits: no_rlimits.then_some(true),
+            rlimit: pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<BTreeMap<_, _>>(),
+            ..Config::default()
+        }
+    }
+
+    /// The arguments the wrapper receives, between `--landlock-exec` and
+    /// the `--` that precedes the command.
+    fn wrapper_args(config: &Config) -> Vec<String> {
+        let guard =
+            SandboxGuard::test_with_hosts(PathBuf::from("/tmp/test-hosts"));
+        let args = build_dry_run_args(
+            config,
+            &PathBuf::from("/home/user/project"),
+            guard.hosts_mount(),
+            guard.resolv_mount(),
+            guard.empty_path(),
+            false,
+        )
+        .unwrap();
+        let start = args
+            .iter()
+            .position(|a| a == "--landlock-exec")
+            .expect("wrapper present");
+        let end = args[start..]
+            .iter()
+            .position(|a| a == "--")
+            .map(|i| start + i)
+            .expect("separator after wrapper args");
+        args[start..end].to_vec()
+    }
+
+    fn triples(config: &Config) -> Vec<(String, u64, u64)> {
+        let mut v: Vec<(String, u64, u64)> = rlimits::effective(config)
+            .unwrap()
+            .iter()
+            .map(|l| (l.name.as_str().to_string(), l.soft, l.hard))
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn reparsed(config: &Config) -> Config {
+        let mut args = wrapper_args(config);
+        args.push("true".into());
+        let cli = crate::cli::parse_from(lexopt::Parser::from_args(args))
+            .expect("wrapper args parse");
+        crate::config::merge(&cli, Config::default())
+    }
+
+    #[test]
+    fn roundtrip_wrapper_rlimit_args_give_the_same_effective_limits() {
+        let outer = base_config(
+            &[
+                ("nproc", "300"),
+                ("nofile", "512"),
+                ("cpu", "120"),
+                ("fsize", "64M"),
+                ("data", "8G"),
+                ("as", "unlimited"),
+                ("core", "0"),
+            ],
+            false,
+        );
+        assert_eq!(triples(&reparsed(&outer)), triples(&outer));
+    }
+
+    #[test]
+    fn roundtrip_no_rlimits_with_explicit_values_survives_forwarding() {
+        let outer = base_config(&[("nofile", "1024")], true);
+        let inner = reparsed(&outer);
+        assert_eq!(triples(&inner), triples(&outer));
+        assert_eq!(triples(&inner).len(), 1, "no default may reappear");
+    }
+
+    #[test]
+    fn roundtrip_lockdown_defaults_survive_forwarding() {
+        let mut outer = base_config(&[("nofile", "1024")], false);
+        outer.lockdown = Some(true);
+        assert_eq!(triples(&reparsed(&outer)), triples(&outer));
+    }
+}
+
+// Explicit limits and `cpus` keep the in-sandbox wrapper.
+//
+// Explicit limits and the CPU set are applied only by the wrapper, so it
+// must run while any is set, even with Landlock, seccomp, the default
+// limits and the network all off; otherwise they are applied nowhere
+// while `--dry-run` and the audit record report them.
+#[cfg(test)]
+mod wrapper_explicit_limit_tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    /// Every control that keeps the wrapper on its own, turned off.
+    fn all_off() -> Config {
+        Config {
+            no_landlock: Some(true),
+            no_seccomp: Some(true),
+            no_rlimits: Some(true),
+            network: Some(false),
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn wrapper_still_skipped_when_nothing_needs_it() {
+        // Hostile half first: the fix must not keep the wrapper for a
+        // launch that has nothing for it to do.
+        let wrapper = resolve_landlock_wrapper(&all_off(), false).unwrap();
+        assert!(wrapper.is_none(), "{wrapper:?}");
+    }
+
+    #[test]
+    fn wrapper_kept_for_an_explicit_limit_with_every_control_off() {
+        let config = Config {
+            rlimit: BTreeMap::from([("nofile".to_string(), "64".to_string())]),
+            ..all_off()
+        };
+        let wrapper = resolve_landlock_wrapper(&config, false).unwrap();
+        assert!(
+            wrapper.is_some(),
+            "--rlimit nofile=64 with every control off must keep the wrapper"
+        );
+        let args = landlock_wrapper_args(&config, &[], false, None);
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--rlimit" && w[1] == "nofile=64"),
+            "the wrapper receives the limit: {args:?}"
+        );
+    }
+
+    #[test]
+    fn wrapper_kept_for_cpus_with_every_control_off() {
+        let config = Config {
+            cpus: Some("0".into()),
+            ..all_off()
+        };
+        let wrapper = resolve_landlock_wrapper(&config, false).unwrap();
+        assert!(wrapper.is_some(), "--cpus 0 must keep the wrapper");
+    }
+
+    #[test]
+    fn parse_ecryptfs_mounts_handles_plain_fnek_and_escapes() {
+        let mountinfo = "\
+22 1 0:20 / / rw,relatime shared:1 - ext4 /dev/sda1 rw
+55 22 0:42 / /home/alice rw,relatime - ecryptfs /home/.ecryptfs/alice/.Private rw,ecryptfs_sig=0123456789abcdef,ecryptfs_cipher=aes
+56 55 0:43 / /home/alice/my\\040vault rw,relatime - ecryptfs /backing/my\\040vault rw,ecryptfs_sig=0123456789abcdef,ecryptfs_fnek_sig=fedcba9876543210
+";
+        let mounts = parse_ecryptfs_mounts(mountinfo);
+        assert_eq!(mounts.len(), 2);
+        // Longest mount point first.
+        assert_eq!(
+            mounts[0].mount_point,
+            PathBuf::from("/home/alice/my vault")
+        );
+        assert_eq!(mounts[0].lower_root, PathBuf::from("/backing/my vault"));
+        assert!(mounts[0].fnek_enabled);
+        assert_eq!(mounts[1].mount_point, PathBuf::from("/home/alice"));
+        assert_eq!(
+            mounts[1].lower_root,
+            PathBuf::from("/home/.ecryptfs/alice/.Private")
+        );
+        assert!(!mounts[1].fnek_enabled);
+    }
+
+    #[test]
+    fn open_ecryptfs_lower_dir_scopes_plain_and_rejects_symlinks() {
+        use std::os::fd::AsRawFd;
+
+        let base = std::env::temp_dir().join(format!(
+            "ai-jail-ecryptfs-lower-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let lower = base.join("lower");
+        let mapped = lower.join("mapped").join("sub");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&mapped).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, lower.join("escape")).unwrap();
+
+        let plain_mount = EcryptfsMount {
+            mount_point: PathBuf::from("/home/fixture"),
+            lower_root: lower.clone(),
+            fnek_enabled: false,
+        };
+        let fd = open_ecryptfs_lower_dir(
+            &plain_mount,
+            Path::new("/home/fixture/mapped/sub"),
+        )
+        .expect("plain lower subdir should open");
+        let expected_meta = std::fs::metadata(&mapped).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            fd_dev_ino(fd.as_raw_fd()),
+            Some((expected_meta.dev(), expected_meta.ino()))
+        );
+
+        // Symlink inside lower_root must be rejected (O_NOFOLLOW).
+        assert!(
+            open_ecryptfs_lower_dir(
+                &plain_mount,
+                Path::new("/home/fixture/escape")
+            )
+            .is_none()
+        );
+
+        // FNEK mount opens lower_root directly even when plaintext relative
+        // name does not exist in lower_root.
+        let fnek_mount = EcryptfsMount {
+            mount_point: PathBuf::from("/home/fnek"),
+            lower_root: lower.clone(),
+            fnek_enabled: true,
+        };
+        let fnek_fd = open_ecryptfs_lower_dir(
+            &fnek_mount,
+            Path::new("/home/fnek/encrypted-name-missing-in-lower"),
+        )
+        .expect("fnek mount should open lower_root");
+        let lower_meta = std::fs::metadata(&lower).unwrap();
+        assert_eq!(
+            fd_dev_ino(fnek_fd.as_raw_fd()),
+            Some((lower_meta.dev(), lower_meta.ino()))
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn landlock_wrapper_args_passes_ecryptfs_lower_fds_before_separator() {
+        let args = landlock_wrapper_args_with_ecryptfs(
+            &all_off(),
+            &[],
+            false,
+            None,
+            &[7, 9],
+        );
+        let sep = args.iter().position(|a| a == "--").unwrap();
+        let fd7 = args
+            .windows(2)
+            .position(|w| w[0] == "--landlock-ecryptfs-lower-fd" && w[1] == "7")
+            .unwrap();
+        let fd9 = args
+            .windows(2)
+            .position(|w| w[0] == "--landlock-ecryptfs-lower-fd" && w[1] == "9")
+            .unwrap();
+        assert!(fd7 < sep && fd9 < sep);
     }
 }

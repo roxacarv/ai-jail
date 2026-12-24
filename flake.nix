@@ -103,6 +103,16 @@
             pkgs.bubblewrap
           ];
 
+          # Integration tests drive fixture traffic with curl and exercise
+          # the real Git credential helper. Launches that keep the caller's
+          # HOME create the trusted config store under it, which the
+          # builder's /homeless-shelter cannot hold.
+          nativeCheckInputs = [
+            pkgs.curl
+            pkgs.git
+            pkgs.writableTmpDirAsHomeHook
+          ];
+
           BWRAP_BIN = "${pkgs.bubblewrap}/bin/bwrap";
 
           # Belt-and-suspenders: strip any /nix/store path that might still
@@ -128,6 +138,7 @@
             rust
             formatter
             pkgs.bubblewrap
+            pkgs.curl
           ];
 
           shellHook = ''

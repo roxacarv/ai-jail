@@ -239,6 +239,13 @@ fn compile_filter(
             rules.insert(nr, vec![]);
         }
     }
+    // --cpus is applied as CPU affinity just before this filter; any
+    // process could otherwise widen its own set again (`taskset -p`).
+    // Reading the set (sched_getaffinity) stays allowed so nproc, make
+    // -j and runtimes size their parallelism to the CPUs they got.
+    if config.cpus.is_some() {
+        rules.insert(libc::SYS_sched_setaffinity, vec![]);
+    }
 
     // SeccompCondition::new compares Dword syscall arguments. MaskedEq(0xF)
     // matches SOCK_RAW despite SOCK_CLOEXEC or SOCK_NONBLOCK type flags.
@@ -321,11 +328,19 @@ fn compile_filter(
     }
     rules.insert(libc::SYS_socket, socket_rules);
 
+    // Compare the ioctl request as a 32-bit value (advisory
+    // GHSA-w976-gw52-hvx2 #2). The kernel reads `cmd` as `unsigned int` and
+    // ignores the upper 32 bits of the register, so a 64-bit (`Qword`) compare
+    // let `TIOCSTI | (1 << 32)` slip past the filter and still reach the same
+    // ioctl — a terminal-injection bypass. `Dword` matches the low 32 bits
+    // exactly as the kernel does. `TIOCSTI` is `c_ulong` on glibc and `c_int`
+    // on musl; mask to u32 first so the widening to the condition's u64 never
+    // sign-extends.
     let tiocsti = SeccompCondition::new(
         1,
-        SeccompCmpArgLen::Qword,
+        SeccompCmpArgLen::Dword,
         SeccompCmpOp::Eq,
-        libc::TIOCSTI,
+        u64::from(libc::TIOCSTI as u32),
     )
     .and_then(|condition| SeccompRule::new(vec![condition]))
     .map_err(|e| format!("Seccomp: failed to build ioctl rules: {e}"))?;
@@ -423,10 +438,88 @@ mod tests {
     }
 
     #[test]
+    fn filter_denies_tiocsti_by_its_real_request_number() {
+        // docs/SECURITY.md states that Linux denies TIOCSTI outright through
+        // seccomp, and nothing checked it. The condition is built by widening
+        // libc::TIOCSTI to the u64 the comparison takes, and that constant is
+        // c_ulong on glibc but c_int on musl (#127) — a widening that went
+        // wrong, or a rule quietly dropped, would leave terminal injection
+        // open with every other test still green.
+        //
+        // Asserting on the compiled program rather than on the constant is
+        // what makes this meaningful: it proves the value the kernel will
+        // compare against, on whatever libc and architecture built it.
+        // Widen exactly the way the production condition does, so the test
+        // follows whatever type this target's libc gives the constant.
+        let (bpf, _, _) = compile_filter(&Config::default()).unwrap();
+        let request: u64 = libc::TIOCSTI as _;
+        assert!(
+            bpf.iter().any(|insn| u64::from(insn.k) == request),
+            "no instruction compares against TIOCSTI ({request:#x}); \
+             the ioctl deny is not in the filter. A constant that widened \
+             wrong lands here too: BPF compares 32-bit words, so a \
+             sign-extended value could never match one"
+        );
+    }
+
+    #[test]
     fn filter_includes_new_deny_rules() {
         assert!(DENY_ALWAYS.contains(&libc::SYS_personality));
         assert!(DENY_ALWAYS.contains(&libc::SYS_pidfd_getfd));
         let (_, clone3_bpf, _) = compile_filter(&Config::default()).unwrap();
         assert!(!clone3_bpf.is_empty());
+    }
+}
+
+// The seccomp lock that makes `--cpus` binding.
+//
+// `Config.cpus: Option<String>`; `compile_filter(&Config)`
+// (existing) denies `sched_setaffinity` only when `cpus` is set, never
+// denies `sched_getaffinity`, and keeps every io_uring syscall denied.
+#[cfg(test)]
+mod seccomp_tests {
+    use super::*;
+
+    fn filter_names(config: &Config, nr: i64) -> bool {
+        let (bpf, _, _) = compile_filter(config).unwrap();
+        bpf.iter().any(|insn| u64::from(insn.k) == nr as u64)
+    }
+
+    fn pinned() -> Config {
+        Config {
+            cpus: Some("0".into()),
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn sched_setaffinity_is_not_denied_without_cpus() {
+        // Hostile half first: the lock must not fire when nothing is pinned.
+        assert!(!filter_names(
+            &Config::default(),
+            libc::SYS_sched_setaffinity
+        ));
+    }
+
+    #[test]
+    fn sched_setaffinity_is_denied_when_cpus_is_set() {
+        assert!(filter_names(&pinned(), libc::SYS_sched_setaffinity));
+    }
+
+    #[test]
+    fn sched_getaffinity_stays_allowed_with_cpus() {
+        assert!(!filter_names(&pinned(), libc::SYS_sched_getaffinity));
+    }
+
+    #[test]
+    fn io_uring_stays_denied_while_cpus_is_set() {
+        // IORING_REGISTER_IOWQ_AFF would set worker affinity.
+        for nr in [
+            libc::SYS_io_uring_setup,
+            libc::SYS_io_uring_enter,
+            libc::SYS_io_uring_register,
+        ] {
+            assert!(filter_names(&pinned(), nr), "io_uring syscall {nr}");
+        }
     }
 }

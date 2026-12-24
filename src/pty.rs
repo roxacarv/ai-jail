@@ -17,11 +17,16 @@
 //! full control over screen recovery.
 //!
 //! By default output is rendered safely: terminal control queries and string
-//! commands are not passed from the sandbox to the host terminal. The
-//! `--terminal-passthrough` opt-in restores raw TUI terminal behavior.
+//! commands are not passed from the sandbox to the host terminal, except a
+//! window title (OSC 0/1/2), which is rebuilt from printable text only.
+//! `--terminal-appearance` additionally permits OSC 11 background queries,
+//! Mode 2031 support probes and light/dark notifications;
+//! `--terminal-passthrough` restores raw TUI terminal behavior.
 
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use nix::sys::signal::{self, Signal};
 use nix::sys::termios::{self, SetArg, Termios};
+use nix::unistd::Pid;
 use std::os::unix::io::{AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
@@ -112,20 +117,87 @@ fn restore_mode(saved: &Termios) {
     let _ = termios::tcsetattr(&stdin, SetArg::TCSANOW, saved);
 }
 
-struct RawModeGuard(Option<Termios>);
+/// Consume a stop notification without reaping an exited child.
+fn take_child_stop(pid: Pid) -> bool {
+    if pid.as_raw() <= 0 {
+        return false;
+    }
+    // SAFETY: zeroed fields are valid for this libc struct and give
+    // WNOHANG calls without an event a distinguishable initial state.
+    let mut info: nix::libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: info is writable for the duration of the waitid call.
+    let ret = unsafe {
+        nix::libc::waitid(
+            nix::libc::P_PID,
+            pid.as_raw() as nix::libc::id_t,
+            &mut info,
+            nix::libc::WSTOPPED | nix::libc::WNOHANG,
+        )
+    };
+    // SAFETY: CLD_STOPPED selects the child status fields of siginfo_t.
+    ret == 0
+        && info.si_code == nix::libc::CLD_STOPPED
+        && unsafe { info.si_pid() } == pid.as_raw()
+}
+
+fn owns_foreground_terminal() -> nix::Result<bool> {
+    let group = nix::unistd::getpgrp();
+    Ok(nix::unistd::tcgetpgrp(std::io::stdin())? == group
+        && nix::unistd::tcgetpgrp(std::io::stdout())? == group)
+}
+
+fn is_foreground_shell_job() -> bool {
+    let group = nix::unistd::getpgrp();
+    let parent = nix::unistd::getppid();
+    // Restrict handoff to a job we lead, with a supervising shell in the
+    // same session outside our group. A waiting wrapper that owns the job
+    // would hide a self-stop from its shell.
+    group == nix::unistd::getpid()
+        && owns_foreground_terminal() == Ok(true)
+        && nix::unistd::getsid(None)
+            .is_ok_and(|sid| nix::unistd::getsid(Some(parent)) == Ok(sid))
+        && nix::unistd::getpgid(Some(parent)).is_ok_and(|pgrp| pgrp != group)
+}
+
+struct RawModeGuard {
+    saved: Termios,
+    active: bool,
+}
 
 impl RawModeGuard {
     fn new(saved: Termios) -> Self {
-        Self(Some(saved))
+        Self {
+            saved,
+            active: true,
+        }
+    }
+
+    fn pause(&mut self) -> nix::Result<()> {
+        termios::tcsetattr(std::io::stdin(), SetArg::TCSANOW, &self.saved)?;
+        self.active = false;
+        Ok(())
+    }
+
+    fn resume(&mut self) -> nix::Result<()> {
+        let mut raw = self.saved.clone();
+        termios::cfmakeraw(&mut raw);
+        termios::tcsetattr(std::io::stdin(), SetArg::TCSANOW, &raw)?;
+        self.active = true;
+        Ok(())
     }
 }
 
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
-        if let Some(saved) = self.0.take() {
-            restore_mode(&saved);
+        if self.active {
+            restore_mode(&self.saved);
         }
     }
+}
+
+struct InteractiveChild<'a> {
+    pid: Pid,
+    terminal: &'a mut RawModeGuard,
 }
 
 fn set_initial_size(fd: &OwnedFd, rows: u16, cols: u16) {
@@ -222,8 +294,11 @@ struct IoLoop<'a> {
     /// re-render (which drops them).
     osc: OscForwarder,
     terminal_passthrough: bool,
+    appearance: TerminalAppearance,
     primary_filter: TerminalFilter,
     status_bar: bool,
+    /// `CSI 6 n` split across reads of the child PTY.
+    cursor_requests: CursorRequestParser,
 }
 
 impl<'a> IoLoop<'a> {
@@ -233,6 +308,7 @@ impl<'a> IoLoop<'a> {
         init_cols: u16,
         resize_redraw_key: Option<&'a [u8]>,
         terminal_passthrough: bool,
+        terminal_appearance: bool,
         status_bar: bool,
     ) -> Self {
         let content_rows = if status_bar { init_rows - 1 } else { init_rows };
@@ -252,10 +328,17 @@ impl<'a> IoLoop<'a> {
             init_rows,
             init_cols,
             resize_redraw_key,
-            osc: OscForwarder::new(terminal_passthrough),
+            osc: OscForwarder::new(
+                terminal_passthrough,
+                terminal_appearance && !terminal_passthrough,
+            ),
             terminal_passthrough,
+            appearance: TerminalAppearance::new(
+                terminal_appearance && !terminal_passthrough,
+            ),
             primary_filter: TerminalFilter::new(),
             status_bar,
+            cursor_requests: CursorRequestParser::default(),
         }
     }
 
@@ -348,28 +431,52 @@ impl<'a> IoLoop<'a> {
     /// `ControlFlow::Break(())` when the loop should exit (child
     /// closed the PTY).
     fn handle_master_read(&mut self, buf: &[u8]) -> std::ops::ControlFlow<()> {
-        self.parser.process(buf);
+        let replies = cursor_replies(
+            &mut self.parser,
+            &mut self.cursor_requests,
+            buf,
+            true,
+        );
         let screen = self.parser.screen();
         let now_alt = screen.alternate_screen();
-
-        // Forward CSI control/query sequences that vt100 silently
-        // drops (kitty keyboard protocol, Device Attributes, XTVERSION
-        // capability queries). Only needed on alt screen paths — the
-        // primary screen uses raw pass-through anyway.
-        if (now_alt || now_alt != self.was_alt_screen)
-            && self.terminal_passthrough
+        // Answer from the vt100 cursor unless this chunk is delivered
+        // raw to the host, which then answers the query itself.
+        if !host_answers_cursor_request(
+            self.terminal_passthrough,
+            self.was_alt_screen,
+            now_alt,
+        ) && !replies.is_empty()
         {
-            forward_terminal_queries(self.stdout, buf);
+            write_all_raw(self.master_raw, &replies);
         }
 
-        // Forward OSC sequences the same way. vt100 parses the OSC
-        // string but never re-emits it via state_diff / state_formatted,
-        // so on the alt screen a fullscreen TUI loses its window-title
-        // updates (OSC 0/1/2 — the tab keeps showing the launch command
-        // instead of "opencode", #57), clipboard writes (OSC 52), and
-        // color queries (OSC 10/11/12). The primary screen's raw
-        // pass-through carries these natively.
-        if now_alt {
+        // Forward CSI control/query sequences that vt100 silently
+        // drops on alt screen paths, where the chunk is re-rendered
+        // instead of passed through. Queries and the kitty keyboard
+        // protocol need passthrough; xterm key-modifier resources
+        // (modifyOtherKeys) carry no reply and the primary filter keeps
+        // them, so they are forwarded either way (#301).
+        if now_alt || now_alt != self.was_alt_screen {
+            let passthrough = self.terminal_passthrough;
+            forward_csi_matching(self.stdout, buf, |b, prefix| {
+                (passthrough && csi_final_forwardable(b, prefix))
+                    || csi_sets_key_modifiers(b, prefix)
+            });
+        }
+
+        // vt100 drops OSC strings and unrecognized CSI modes on the alt
+        // screen. With the narrow appearance opt-in, scan both screens:
+        // the primary filter removes Mode 2031 controls and probes
+        // before the scanner puts back only their exact forms.
+        if self.appearance.allowed {
+            for &b in buf {
+                self.osc.push(self.stdout, b);
+                if self.osc.take_appearance_query() {
+                    self.appearance.query_sent();
+                }
+                self.appearance.child_byte(self.stdout, b);
+            }
+        } else if now_alt || !self.terminal_passthrough {
             self.osc.feed(self.stdout, buf);
         }
 
@@ -383,7 +490,14 @@ impl<'a> IoLoop<'a> {
                 }
             }
             write_all_raw(self.stdout, b"\x1b[H\x1b[J");
-            let output = screen.state_formatted();
+            // `state_formatted` writes input modes as changes from the
+            // terminal defaults, so a mode the child just turned off (the
+            // mouse on leaving a picker) emits nothing and stays on in the
+            // outer terminal. Rebuild the contents instead and diff the
+            // input modes against the screen the terminal is showing.
+            let mut output = screen.contents_formatted();
+            output
+                .extend_from_slice(&screen.input_mode_diff(&self.prev_screen));
             write_all_raw(self.stdout, &output);
             self.was_alt_screen = now_alt;
         } else if now_alt {
@@ -450,6 +564,14 @@ impl<'a> IoLoop<'a> {
         }
     }
 
+    /// Deliver a lone Escape key after a short grace period for a
+    /// terminal response split across adjacent reads.
+    fn flush_input_escape(&mut self) {
+        if let Some(prefix) = self.appearance.host.flush_escape() {
+            write_all_raw(self.master_raw, prefix);
+        }
+    }
+
     /// Status bar / pending redraw-key flush, run when the child is
     /// quiet (no POLLIN on master).
     fn flush_when_idle(&mut self) {
@@ -457,6 +579,7 @@ impl<'a> IoLoop<'a> {
             crate::statusbar::redraw();
             self.pending_redraw = false;
         }
+        self.flush_input_escape();
         self.maybe_inject_resize_key();
     }
 
@@ -473,14 +596,51 @@ impl<'a> IoLoop<'a> {
     }
 }
 
+fn suspend_with_child(
+    child: &mut InteractiveChild<'_>,
+    state: &mut IoLoop<'_>,
+) -> nix::Result<bool> {
+    child.terminal.pause()?;
+    if state.appearance.mode_enabled {
+        write_all_raw(state.stdout, b"\x1b[?2031l");
+    }
+    crate::output::terminal_reset();
+
+    // Stop only our process. With a direct foreground shell job, this is
+    // sufficient for the shell to reclaim the terminal.
+    signal::raise(Signal::SIGTSTP)?;
+
+    // If resumed with bg, leave terminal modes and input with the shell
+    // until it brings this job to the foreground. An interrupted launch
+    // must still continue its child long enough to receive the signal.
+    while !owns_foreground_terminal()? {
+        if crate::signals::cancellation_signal().is_some() {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    child.terminal.resume()?;
+    if state.parser.screen().alternate_screen() {
+        write_all_raw(state.stdout, b"\x1b[?1049h");
+    }
+    if state.appearance.mode_enabled {
+        write_all_raw(state.stdout, b"\x1b[?2031h");
+    }
+    set_sigwinch_pending();
+    state.handle_sigwinch();
+    Ok(true)
+}
+
 fn io_loop(
     master: &OwnedFd,
-    init_rows: u16,
-    init_cols: u16,
+    dimensions: (u16, u16),
     resize_redraw_key: Option<&[u8]>,
     terminal_passthrough: bool,
+    terminal_appearance: bool,
     status_bar: bool,
+    mut interactive_child: Option<InteractiveChild<'_>>,
 ) {
+    let stdin_is_tty = interactive_child.is_some();
     let stdin_fd = std::io::stdin().as_raw_fd();
     let master_raw = master.as_raw_fd();
     let stdin_bfd = unsafe { BorrowedFd::borrow_raw(stdin_fd) };
@@ -489,10 +649,11 @@ fn io_loop(
 
     let mut state = IoLoop::new(
         master_raw,
-        init_rows,
-        init_cols,
+        dimensions.0,
+        dimensions.1,
         resize_redraw_key,
         terminal_passthrough,
+        terminal_appearance,
         status_bar,
     );
     if status_bar {
@@ -500,13 +661,47 @@ fn io_loop(
     }
     state.prime_terminal();
 
+    let mut fds = vec![PollFd::new(master_bfd, PollFlags::POLLIN)];
+    // Redirected stdin belongs to the child directly. Reading it here
+    // would steal its input, and polling an exhausted pipe would spin.
+    if stdin_is_tty {
+        fds.push(PollFd::new(stdin_bfd, PollFlags::POLLIN));
+    }
     loop {
+        if let Some(child) = &mut interactive_child
+            && take_child_stop(child.pid)
+        {
+            let handoff = if is_foreground_shell_job() {
+                suspend_with_child(child, &mut state)
+            } else {
+                if owns_foreground_terminal() == Ok(true) {
+                    crate::output::warn(
+                        "Resuming the stopped command because this launch does not own its shell job. Run ai-jail directly to use fg.",
+                    );
+                }
+                Ok(true)
+            };
+            // The stop was observed on our direct, unreaped child. No
+            // process group or other PID receives the continuation.
+            let _ = signal::kill(child.pid, Signal::SIGCONT);
+            match handoff {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => {
+                    if owns_foreground_terminal() == Ok(true) {
+                        crate::output::warn(&format!(
+                            "PTY job control: {error}"
+                        ));
+                    }
+                    if !child.terminal.active {
+                        return;
+                    }
+                }
+            }
+        }
         state.handle_sigwinch();
+        state.flush_input_escape();
 
-        let mut fds = [
-            PollFd::new(stdin_bfd, PollFlags::POLLIN),
-            PollFd::new(master_bfd, PollFlags::POLLIN),
-        ];
         if status_bar && crate::statusbar::take_requests() {
             state.pending_redraw = true;
         }
@@ -523,7 +718,7 @@ fn io_loop(
 
         // Check master (child output) first for responsiveness.
         let mut should_break = false;
-        if let Some(revents) = fds[1].revents() {
+        if let Some(revents) = fds[0].revents() {
             if revents.contains(PollFlags::POLLIN) {
                 match nix::unistd::read(master_raw, &mut buf) {
                     Ok(0) => {
@@ -551,7 +746,7 @@ fn io_loop(
 
         // Status bar / resize-key flush when child is quiet.
         let child_quiet = !matches!(
-            fds[1].revents(),
+            fds[0].revents(),
             Some(r) if r.contains(PollFlags::POLLIN)
         );
         if child_quiet {
@@ -559,16 +754,19 @@ fn io_loop(
         }
 
         // stdin (user input) → PTY master.
-        if let Some(revents) = fds[0].revents()
+        if let Some(revents) = fds.get(1).and_then(|fd| fd.revents())
             && revents.contains(PollFlags::POLLIN)
         {
             match nix::unistd::read(stdin_fd, &mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
                     if terminal_passthrough
-                        || !looks_like_terminal_reply(&buf[..n])
+                        || state.appearance.can_forward_input_raw(&buf[..n])
                     {
                         write_all_raw(master_raw, &buf[..n]);
+                    } else {
+                        let input = state.appearance.host_input(&buf[..n]);
+                        write_all_raw(master_raw, &input);
                     }
                 }
                 Err(nix::errno::Errno::EINTR) => {}
@@ -577,6 +775,13 @@ fn io_loop(
         }
     }
 
+    if state.appearance.mode_enabled
+        && std::io::IsTerminal::is_terminal(&std::io::stdout())
+    {
+        // A child can crash after subscribing. Never leave the host sending
+        // unsolicited light/dark notifications into the next shell.
+        write_all_raw(nix::libc::STDOUT_FILENO, b"\x1b[?2031l");
+    }
     // Defensive terminal-mode reset (issue #40). The raw-mode guard
     // restores termios separately on Drop.
     crate::output::terminal_reset();
@@ -606,15 +811,196 @@ fn csi_final_forwardable(final_b: u8, prefix: Option<u8>) -> bool {
     }
 }
 
+/// xterm XTMODKEYS: `CSI > Pp ; Pv m` sets a key-modifier resource such
+/// as modifyOtherKeys (`CSI > 4 ; 2 m`), and `CSI > Pp m` resets it. The
+/// `>` prefix tells it apart from SGR. It only sets a mode and draws no
+/// reply. vt100 swallows it on the alt screen, so a child that enables
+/// modifyOtherKeys and then resets it there would leave the host terminal
+/// sending extended key encodings (`;5;100~` for Ctrl+D) after exit.
+fn csi_sets_key_modifiers(final_b: u8, prefix: Option<u8>) -> bool {
+    final_b == b'm' && prefix == Some(b'>')
+}
+
+/// Parser state for a `CSI 6 n` cursor-position request in child output.
+///
+/// Drawing commands stay inside vt100. This only notices the request so
+/// the proxy can answer it. Forwarding it to the real terminal would
+/// race the cursor the proxy itself draws (status bar, scroll region).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CursorReqState {
+    #[default]
+    Ground,
+    Esc,
+    /// Saw `ESC [` or an 8-bit CSI, waiting for the first parameter byte.
+    Csi,
+    /// Saw a parameter that is exactly `6`, with no other bytes yet.
+    Param6,
+    /// Some other CSI. Wait for its final byte.
+    Skip,
+    /// OSC, DCS, APC, or PM. A `CSI 6 n` in a string is not a query.
+    String,
+    /// Saw `ESC` inside a string, waiting for ST (`\`) or another byte.
+    StringEsc,
+}
+
+/// Incomplete `CSI 6 n` carried across reads of the child PTY.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CursorRequestParser {
+    state: CursorReqState,
+}
+
+impl CursorRequestParser {
+    /// End offsets (exclusive) of each completed `CSI 6 n` in `data`.
+    fn observe(&mut self, data: &[u8]) -> Vec<usize> {
+        let mut ends = Vec::new();
+        for (i, &b) in data.iter().enumerate() {
+            self.step(b, i, &mut ends);
+        }
+        ends
+    }
+
+    fn step(&mut self, b: u8, index: usize, ends: &mut Vec<usize>) {
+        self.state = match self.state {
+            CursorReqState::Ground => self.ground(b),
+            CursorReqState::Esc => self.after_esc(b),
+            CursorReqState::Csi => self.csi(b),
+            CursorReqState::Param6 => self.param6(b, index, ends),
+            CursorReqState::Skip => self.skip(b),
+            CursorReqState::String => self.string(b),
+            CursorReqState::StringEsc => self.string_esc(b),
+        };
+    }
+
+    fn ground(&self, b: u8) -> CursorReqState {
+        match b {
+            0x1b => CursorReqState::Esc,
+            0x9b => CursorReqState::Csi,
+            0x90 | 0x9d | 0x9e | 0x9f => CursorReqState::String,
+            _ => CursorReqState::Ground,
+        }
+    }
+
+    fn after_esc(&self, b: u8) -> CursorReqState {
+        match b {
+            b'[' => CursorReqState::Csi,
+            b']' | b'P' | b'X' | b'^' | b'_' => CursorReqState::String,
+            0x1b => CursorReqState::Esc,
+            _ => CursorReqState::Ground,
+        }
+    }
+
+    fn csi(&self, b: u8) -> CursorReqState {
+        match b {
+            b'6' => CursorReqState::Param6,
+            0x1b => CursorReqState::Esc,
+            0x40..=0x7e => CursorReqState::Ground,
+            _ => CursorReqState::Skip,
+        }
+    }
+
+    fn param6(
+        &self,
+        b: u8,
+        index: usize,
+        ends: &mut Vec<usize>,
+    ) -> CursorReqState {
+        match b {
+            b'n' => {
+                ends.push(index + 1);
+                CursorReqState::Ground
+            }
+            0x1b => CursorReqState::Esc,
+            0x40..=0x7e => CursorReqState::Ground,
+            _ => CursorReqState::Skip,
+        }
+    }
+
+    fn skip(&self, b: u8) -> CursorReqState {
+        match b {
+            0x1b => CursorReqState::Esc,
+            0x40..=0x7e => CursorReqState::Ground,
+            _ => CursorReqState::Skip,
+        }
+    }
+
+    fn string(&self, b: u8) -> CursorReqState {
+        match b {
+            0x07 | 0x9c => CursorReqState::Ground,
+            0x1b => CursorReqState::StringEsc,
+            _ => CursorReqState::String,
+        }
+    }
+
+    fn string_esc(&self, b: u8) -> CursorReqState {
+        match b {
+            b'\\' | 0x9c => CursorReqState::Ground,
+            0x1b => CursorReqState::StringEsc,
+            _ => CursorReqState::String,
+        }
+    }
+}
+
+/// CPR for a 0-based vt100 cursor. The terminal report is 1-based.
+fn cursor_position_report(row: u16, col: u16) -> Vec<u8> {
+    format!("\x1b[{};{}R", row + 1, col + 1).into_bytes()
+}
+
+/// Feed `data` to `parser` and build one CPR per completed `CSI 6 n`.
+///
+/// The cursor is read when the request completes, so later bytes in the
+/// same chunk do not change that report. `synthesize` is false when the
+/// real terminal will answer (primary screen with passthrough): the
+/// screen and the scanner still advance, and no local report is built.
+fn cursor_replies(
+    parser: &mut vt100::Parser,
+    requests: &mut CursorRequestParser,
+    data: &[u8],
+    synthesize: bool,
+) -> Vec<u8> {
+    let ends = requests.observe(data);
+    if !synthesize || ends.is_empty() {
+        parser.process(data);
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut start = 0;
+    for end in ends {
+        parser.process(&data[start..end]);
+        start = end;
+        let (row, col) = parser.screen().cursor_position();
+        out.extend(cursor_position_report(row, col));
+    }
+    if start < data.len() {
+        parser.process(&data[start..]);
+    }
+    out
+}
+
+/// The real terminal sees child bytes raw only while we stay on the
+/// primary screen with passthrough on. That is the one case where it
+/// answers `CSI 6 n` itself.
+fn host_answers_cursor_request(
+    passthrough: bool,
+    was_alt: bool,
+    now_alt: bool,
+) -> bool {
+    passthrough && !was_alt && !now_alt
+}
+
 /// Scan child output for CSI control/query sequences that vt100 does
 /// not re-emit through `state_diff()` / `state_formatted()` and forward
-/// them verbatim to the real terminal. Covers the kitty keyboard
-/// protocol and terminal capability queries (Device Attributes,
-/// XTVERSION). See [`csi_final_forwardable`] for the exact set.
+/// the complete 7-bit ones whose final byte and private prefix satisfy
+/// `forward` verbatim to the real terminal: the kitty keyboard protocol
+/// and capability queries ([`csi_final_forwardable`]) and xterm
+/// key-modifier resources ([`csi_sets_key_modifiers`]).
 ///
 /// Only needed on the alt screen — the primary screen uses raw
-/// pass-through, which carries these natively.
-fn forward_terminal_queries(fd: i32, data: &[u8]) {
+/// pass-through or the primary filter, which carry these natively.
+fn forward_csi_matching(
+    fd: i32,
+    data: &[u8],
+    forward: impl Fn(u8, Option<u8>) -> bool,
+) {
     // Tiny state machine:  0=ground  1=ESC  2=CSI-start  3=params
     let mut st: u8 = 0;
     let mut start: usize = 0;
@@ -641,7 +1027,7 @@ fn forward_terminal_queries(fd: i32, data: &[u8]) {
                     prefix = Some(b);
                     st = 3;
                 } else if (0x40..=0x7e).contains(&b) {
-                    if csi_final_forwardable(b, prefix) {
+                    if forward(b, prefix) {
                         write_all_raw(fd, &data[start..=i]);
                     }
                     st = 0;
@@ -652,7 +1038,7 @@ fn forward_terminal_queries(fd: i32, data: &[u8]) {
             3 => {
                 if (0x40..=0x7e).contains(&b) {
                     // Final byte
-                    if csi_final_forwardable(b, prefix) {
+                    if forward(b, prefix) {
                         write_all_raw(fd, &data[start..=i]);
                     }
                     st = 0;
@@ -664,15 +1050,424 @@ fn forward_terminal_queries(fd: i32, data: &[u8]) {
     }
 }
 
-/// Conservative recognition of terminal replies read from the real terminal.
-/// These are only useful after a query was deliberately forwarded.
-fn looks_like_terminal_reply(data: &[u8]) -> bool {
-    (data.starts_with(b"\x1b[") || data.starts_with(&[0x9b]))
-        && data.last().is_some_and(|b| matches!(b, b'R' | b'c' | b'n'))
-        || data.starts_with(b"\x1bP")
-        || data
-            .first()
-            .is_some_and(|b| matches!(b, 0x90 | 0x9d | 0x9e | 0x9f))
+/// Only the appearance protocol gets a narrow exception to the default
+/// terminal-reply filter. OMP sends DA1 sentinels before and after OSC 11:
+/// keep their replies in order so its probe FIFO can complete.
+struct TerminalAppearance {
+    allowed: bool,
+    mode_enabled: bool,
+    awaiting_color: bool,
+    da1_outstanding: u8,
+    mode_query_outstanding: u8,
+    utf8_remaining: u8,
+    child_state: AppearanceChildState,
+    host: HostInputFilter,
+}
+
+#[derive(Default)]
+enum AppearanceChildState {
+    #[default]
+    Ground,
+    Esc,
+    Csi(usize),
+    ModeQuery,
+    SkipCsi,
+    String,
+    StringEsc,
+}
+
+impl TerminalAppearance {
+    fn new(allowed: bool) -> Self {
+        Self {
+            allowed,
+            mode_enabled: false,
+            awaiting_color: false,
+            da1_outstanding: 0,
+            mode_query_outstanding: 0,
+            utf8_remaining: 0,
+            child_state: AppearanceChildState::Ground,
+            host: HostInputFilter::new(),
+        }
+    }
+
+    fn query_sent(&mut self) {
+        self.awaiting_color = true;
+    }
+
+    fn child_byte(&mut self, fd: i32, b: u8) {
+        use self::AppearanceChildState as State;
+        // UTF-8 continuation bytes can equal C1 control introducers.
+        // Keep the scanner aligned with the primary-screen filter.
+        if matches!(self.child_state, State::Ground) {
+            if self.utf8_remaining > 0 && (0x80..=0xbf).contains(&b) {
+                self.utf8_remaining -= 1;
+                return;
+            }
+            self.utf8_remaining = match b {
+                0xc2..=0xdf => 1,
+                0xe0..=0xef => 2,
+                0xf0..=0xf4 => 3,
+                _ => 0,
+            };
+            if self.utf8_remaining > 0 {
+                return;
+            }
+        }
+        self.child_state = match self.child_state {
+            State::Ground => match b {
+                0x1b => State::Esc,
+                0x90 | 0x9d | 0x9e | 0x9f => State::String,
+                0x9b => State::SkipCsi,
+                _ => State::Ground,
+            },
+            State::Esc => match b {
+                b'[' => State::Csi(0),
+                b']' | b'P' | b'X' | b'^' | b'_' => State::String,
+                0x1b => State::Esc,
+                _ => State::Ground,
+            },
+            State::Csi(index) => {
+                const MODE: &[u8] = b"?2031";
+                if b == 0x1b {
+                    State::Esc
+                } else if index == 0 && b == b'c' {
+                    write_all_raw(fd, b"\x1b[c");
+                    self.da1_outstanding =
+                        self.da1_outstanding.saturating_add(1);
+                    State::Ground
+                } else if index == MODE.len() && matches!(b, b'h' | b'l') {
+                    let seq = if b == b'h' {
+                        b"\x1b[?2031h"
+                    } else {
+                        b"\x1b[?2031l"
+                    };
+                    write_all_raw(fd, seq);
+                    self.mode_enabled = b == b'h';
+                    State::Ground
+                } else if index == MODE.len() && b == b'$' {
+                    State::ModeQuery
+                } else if MODE.get(index) == Some(&b) {
+                    State::Csi(index + 1)
+                } else if (0x40..=0x7e).contains(&b) {
+                    State::Ground
+                } else {
+                    State::SkipCsi
+                }
+            }
+            State::ModeQuery => match b {
+                b'p' => {
+                    write_all_raw(fd, b"\x1b[?2031$p");
+                    self.mode_query_outstanding =
+                        self.mode_query_outstanding.saturating_add(1);
+                    State::Ground
+                }
+                0x1b => State::Esc,
+                0x40..=0x7e => State::Ground,
+                _ => State::SkipCsi,
+            },
+            State::SkipCsi => match b {
+                0x1b => State::Esc,
+                0x40..=0x7e => State::Ground,
+                _ => State::SkipCsi,
+            },
+            State::String => match b {
+                0x07 | 0x9c => State::Ground,
+                0x1b => State::StringEsc,
+                _ => State::String,
+            },
+            State::StringEsc => match b {
+                b'\\' | 0x9c => State::Ground,
+                0x1b => State::StringEsc,
+                _ => State::String,
+            },
+        };
+    }
+
+    fn can_forward_input_raw(&self, data: &[u8]) -> bool {
+        matches!(self.host.state, HostInputState::Ground)
+            && self.host.utf8_remaining == 0
+            && data.iter().all(|&b| b < 0x80 && b != 0x1b)
+    }
+
+    fn host_input(&mut self, data: &[u8]) -> Vec<u8> {
+        self.host.feed(
+            data,
+            self.allowed && self.mode_enabled,
+            &mut self.awaiting_color,
+            &mut self.da1_outstanding,
+            &mut self.mode_query_outstanding,
+        )
+    }
+}
+
+#[derive(Default)]
+enum HostInputState {
+    #[default]
+    Ground,
+    Esc,
+    Csi,
+    Osc,
+    OscEsc,
+    String,
+    StringEsc,
+    SkipCsi,
+}
+
+/// Split-read-safe host reply filter: preserve ordinary input and key
+/// sequences, but never pass an arbitrary OSC or a terminal reply through.
+struct HostInputFilter {
+    state: HostInputState,
+    pending: Vec<u8>,
+    utf8_remaining: u8,
+    escape_at: Instant,
+}
+
+impl HostInputFilter {
+    fn new() -> Self {
+        Self {
+            state: HostInputState::Ground,
+            pending: Vec::new(),
+            utf8_remaining: 0,
+            escape_at: Instant::now(),
+        }
+    }
+
+    fn flush_escape(&mut self) -> Option<&'static [u8]> {
+        // A lone Escape or Meta+[ key can be a fragmented reply.
+        // Release only those exact prefixes after one poll interval.
+        let prefix = match (&self.state, self.pending.as_slice()) {
+            (HostInputState::Esc, b"\x1b") => b"\x1b".as_slice(),
+            (HostInputState::Csi, b"\x1b[") => b"\x1b[".as_slice(),
+            _ => return None,
+        };
+        if self.escape_at.elapsed() < Duration::from_millis(100) {
+            return None;
+        }
+        self.state = HostInputState::Ground;
+        self.pending.clear();
+        Some(prefix)
+    }
+
+    fn feed(
+        &mut self,
+        data: &[u8],
+        notifications: bool,
+        awaiting_color: &mut bool,
+        da1_outstanding: &mut u8,
+        mode_query_outstanding: &mut u8,
+    ) -> Vec<u8> {
+        use self::HostInputState as State;
+        let mut out = Vec::with_capacity(data.len());
+        for &b in data {
+            if matches!(self.state, State::Ground) {
+                if self.utf8_remaining > 0 && (0x80..=0xbf).contains(&b) {
+                    self.utf8_remaining -= 1;
+                    out.push(b);
+                    continue;
+                }
+                self.utf8_remaining = match b {
+                    0xc2..=0xdf => 1,
+                    0xe0..=0xef => 2,
+                    0xf0..=0xf4 => 3,
+                    _ => 0,
+                };
+            }
+            self.state = match self.state {
+                State::Ground => match b {
+                    0x1b => {
+                        self.pending.push(b);
+                        self.escape_at = Instant::now();
+                        State::Esc
+                    }
+                    0x9b => {
+                        self.pending.push(b);
+                        State::Csi
+                    }
+                    0x90 | 0x9d | 0x9e | 0x9f => State::String,
+                    _ => {
+                        out.push(b);
+                        State::Ground
+                    }
+                },
+                State::Esc => match b {
+                    b'[' => {
+                        self.pending.push(b);
+                        State::Csi
+                    }
+                    b']' => {
+                        self.pending.push(b);
+                        State::Osc
+                    }
+                    b'P' | b'X' | b'^' | b'_' => {
+                        self.pending.clear();
+                        State::String
+                    }
+                    _ => {
+                        out.push(0x1b);
+                        self.pending.clear();
+                        if b == 0x1b {
+                            self.pending.push(b);
+                            self.escape_at = Instant::now();
+                            State::Esc
+                        } else {
+                            out.push(b);
+                            State::Ground
+                        }
+                    }
+                },
+                State::Csi => {
+                    if b == 0x1b {
+                        self.pending.clear();
+                        self.pending.push(b);
+                        self.escape_at = Instant::now();
+                        State::Esc
+                    } else {
+                        self.pending.push(b);
+                        if (0x40..=0x7e).contains(&b) {
+                            if notifications
+                                && matches!(
+                                    self.pending.as_slice(),
+                                    b"\x1b[?997;1n" | b"\x1b[?997;2n"
+                                )
+                            {
+                                out.extend_from_slice(&self.pending);
+                            } else if b == b'c'
+                                && *da1_outstanding > 0
+                                && is_da1_reply(&self.pending)
+                            {
+                                out.extend_from_slice(&self.pending);
+                                *da1_outstanding -= 1;
+                            } else if b == b'y'
+                                && *mode_query_outstanding > 0
+                                && is_mode_report(&self.pending)
+                            {
+                                out.extend_from_slice(&self.pending);
+                                *mode_query_outstanding -= 1;
+                            } else if !matches!(b, b'R' | b'c' | b'n')
+                                && !(b == b'y' && self.pending.contains(&b'$'))
+                            {
+                                out.extend_from_slice(&self.pending);
+                            }
+                            self.pending.clear();
+                            State::Ground
+                        } else if self.pending.len() > 128 {
+                            self.pending.clear();
+                            State::SkipCsi
+                        } else {
+                            State::Csi
+                        }
+                    }
+                }
+                State::Osc | State::OscEsc => {
+                    if matches!(self.state, State::OscEsc) && b == b'\\'
+                        || matches!(self.state, State::Osc) && b == 0x07
+                    {
+                        self.pending.push(b);
+                        if *awaiting_color && is_osc11_reply(&self.pending) {
+                            out.extend_from_slice(&self.pending);
+                            *awaiting_color = false;
+                        }
+                        self.pending.clear();
+                        State::Ground
+                    } else if b == 0x1b {
+                        if self.pending.len() <= 128 {
+                            self.pending.push(b);
+                        }
+                        State::OscEsc
+                    } else if b == 0x9c {
+                        self.pending.clear();
+                        State::Ground
+                    } else {
+                        if self.pending.len() <= 128 {
+                            self.pending.push(b);
+                        }
+                        State::Osc
+                    }
+                }
+                State::String => match b {
+                    0x07 | 0x9c => State::Ground,
+                    0x1b => State::StringEsc,
+                    _ => State::String,
+                },
+                State::StringEsc => match b {
+                    b'\\' | 0x9c => State::Ground,
+                    0x1b => State::StringEsc,
+                    _ => State::String,
+                },
+                State::SkipCsi => match b {
+                    0x40..=0x7e => State::Ground,
+                    _ => State::SkipCsi,
+                },
+            };
+        }
+        out
+    }
+}
+
+fn is_da1_reply(seq: &[u8]) -> bool {
+    let params = seq
+        .strip_prefix(b"\x1b[?")
+        .and_then(|seq| seq.strip_suffix(b"c"));
+    params.is_some_and(|params| {
+        params.first().is_some_and(u8::is_ascii_digit)
+            && params.iter().all(|&b| b.is_ascii_digit() || b == b';')
+    })
+}
+
+fn is_osc11_reply(seq: &[u8]) -> bool {
+    let Some(body) = seq.strip_prefix(b"\x1b]11;") else {
+        return false;
+    };
+    let Some(color) = body
+        .strip_suffix(b"\x07")
+        .or_else(|| body.strip_suffix(b"\x1b\\"))
+    else {
+        return false;
+    };
+    let rgb = color
+        .strip_prefix(b"rgb:")
+        .or_else(|| color.strip_prefix(b"rgba:"));
+    let Some(rgb) = rgb else {
+        return false;
+    };
+    let mut parts = rgb.split(|&b| b == b'/');
+    (0..3).all(|_| {
+        parts.next().is_some_and(|part| {
+            (1..=4).contains(&part.len())
+                && part.iter().all(u8::is_ascii_hexdigit)
+        })
+    }) && parts.next().is_none()
+}
+
+fn is_mode_report(seq: &[u8]) -> bool {
+    seq.strip_prefix(b"\x1b[?2031;")
+        .and_then(|seq| seq.strip_suffix(b"$y"))
+        .is_some_and(|status| {
+            matches!(status, b"0" | b"1" | b"2" | b"3" | b"4")
+        })
+}
+
+/// A terminal treats zero-padded and grouped private-mode params as modes
+/// too; suppress Mode 2031 controls and DECRQM probes before the
+/// exact-sequence forwarder puts back only the opted-in forms.
+fn contains_appearance_mode(seq: &[u8]) -> bool {
+    let params = seq
+        .strip_prefix(b"\x1b[?")
+        .or_else(|| seq.strip_prefix(b"\x9b?"));
+    let Some(params) = params else {
+        return false;
+    };
+    let params = if matches!(params.last(), Some(b'h' | b'l')) {
+        &params[..params.len() - 1]
+    } else if let Some(params) = params.strip_suffix(b"$p") {
+        params
+    } else {
+        return false;
+    };
+    params.split(|&b| b == b';' || b == b':').any(|part| {
+        let value = part.iter().copied().skip_while(|&b| b == b'0');
+        value.eq(b"2031".iter().copied())
+    })
 }
 
 enum FilterState {
@@ -681,13 +1476,30 @@ enum FilterState {
     Csi,
     String,
     StringEsc,
+    /// Inside `ESC %` — a character-set designation, dropped whole.
+    Charset,
 }
 
 /// Streaming primary-screen filter. It retains normal text and CSI display
 /// controls while dropping OSC, DCS, APC, PM and terminal capability queries.
+///
+/// The child's output is UTF-8. A byte in `0x80..=0x9f` is only an 8-bit C1
+/// control when it stands on its own; inside a multi-byte character it is a
+/// continuation byte and must pass through untouched. The block characters
+/// U+2590..U+259F (`▐▛▜▝…`, the Claude Code logo) encode as `E2 96 90..9F`,
+/// so without that distinction the filter mistook them for DCS/CSI/OSC
+/// introducers and a C1 ST, swallowing rows of the banner and leaking the
+/// tail of the window-title OSC as text.
 struct TerminalFilter {
     state: FilterState,
     pending: Vec<u8>,
+    /// Continuation bytes still expected for the UTF-8 character in
+    /// progress; while non-zero, `0x80..=0xbf` is character data.
+    utf8_remaining: u8,
+    /// `0xc2` lead byte held back in Ground state until its continuation
+    /// arrives: `c2 80..=c2 9f` is a UTF-8-encoded C1 control and is
+    /// dropped like its raw 8-bit form.
+    c1_lead: bool,
 }
 
 impl TerminalFilter {
@@ -695,12 +1507,113 @@ impl TerminalFilter {
         Self {
             state: FilterState::Ground,
             pending: Vec::new(),
+            utf8_remaining: 0,
+            c1_lead: false,
         }
+    }
+
+    /// Track UTF-8 sequence boundaries. Returns `true` when `b` is part
+    /// of a multi-byte character (lead or continuation byte) and must be
+    /// treated as plain data rather than a C1 control.
+    fn utf8_char_byte(&mut self, b: u8) -> bool {
+        if self.utf8_remaining > 0 {
+            if (0x80..=0xbf).contains(&b) {
+                self.utf8_remaining -= 1;
+                return true;
+            }
+            // Truncated sequence: `b` stands on its own.
+            self.utf8_remaining = 0;
+        }
+        self.utf8_remaining = match b {
+            0xc2..=0xdf => 1,
+            0xe0..=0xef => 2,
+            0xf0..=0xf4 => 3,
+            _ => 0,
+        };
+        self.utf8_remaining > 0
     }
 
     fn feed(&mut self, data: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(data.len());
         for &b in data {
+            // UTF-8-encoded C1 controls (U+0080..=U+009F, bytes
+            // `c2 80..=c2 9f`): a terminal that honours UTF-8 C1 acts on
+            // them exactly like the raw 8-bit forms this filter drops,
+            // so the pair is dropped too. The `c2` lead is held back in
+            // Ground until the continuation decides; a non-C1
+            // continuation (e.g. `c2 a0`, U+00A0) forwards both bytes.
+            if self.c1_lead {
+                self.c1_lead = false;
+                if (0x80..=0xbf).contains(&b) {
+                    self.utf8_remaining = 0;
+                    if (0x80..=0x9f).contains(&b) {
+                        continue;
+                    }
+                    out.push(0xc2);
+                    out.push(b);
+                    continue;
+                }
+                // Truncated sequence: the held lead is lone data and
+                // `b` stands on its own.
+                out.push(0xc2);
+                self.utf8_remaining = 0;
+            }
+            if matches!(self.state, FilterState::Esc) && b == 0xc2 {
+                out.extend_from_slice(&self.pending);
+                self.pending.clear();
+                self.state = FilterState::Ground;
+            }
+            if matches!(self.state, FilterState::Ground) && b == 0xc2 {
+                self.c1_lead = true;
+                self.utf8_remaining = 1;
+                continue;
+            }
+            if self.utf8_char_byte(b) {
+                // Character data: never an introducer or terminator.
+                match self.state {
+                    FilterState::Ground => out.push(b),
+                    FilterState::Esc => {
+                        self.pending.push(b);
+                        out.extend_from_slice(&self.pending);
+                        self.pending.clear();
+                        self.state = FilterState::Ground;
+                    }
+                    FilterState::Csi => {
+                        self.pending.push(b);
+                        if self.pending.len() > OSC_MAX_LEN {
+                            self.pending.clear();
+                            self.state = FilterState::Ground;
+                        }
+                    }
+                    FilterState::String => {}
+                    FilterState::StringEsc => {
+                        self.state = FilterState::String;
+                    }
+                    // Payload bytes here are ASCII in practice; drop any
+                    // stray byte with the rest of the sequence.
+                    FilterState::Charset => self.state = FilterState::Ground,
+                }
+                continue;
+            }
+            // A fresh ESC outside a string aborts any partial sequence and
+            // starts a new one, and the abandoned bytes are never forwarded.
+            // Terminals collapse `ESC ESC` and `ESC [ ESC` into a single
+            // introducer, so forwarding the partial (the previous behaviour)
+            // let `ESC ESC ]52;…BEL` and `ESC [ ESC ]…` smuggle an OSC past
+            // the filter (advisory-class terminal-injection). Inside a string
+            // ESC may be part of the ST terminator, so String/StringEsc keep
+            // their own handling below.
+            if b == 0x1b
+                && !matches!(
+                    self.state,
+                    FilterState::String | FilterState::StringEsc
+                )
+            {
+                self.pending.clear();
+                self.pending.push(b);
+                self.state = FilterState::Esc;
+                continue;
+            }
             match self.state {
                 FilterState::Ground => {
                     if b == 0x1b {
@@ -720,6 +1633,17 @@ impl TerminalFilter {
                         self.pending.push(b);
                         self.state = FilterState::Csi;
                     }
+                    // `ESC % @` returns the terminal to ISO 8859-1, where
+                    // 0x80..=0x9f are C1 controls again. Everything below
+                    // assumes the terminal stays in UTF-8 mode — that is what
+                    // makes it safe to pass a continuation byte through as
+                    // character data — so the sequence that revokes the
+                    // assumption has to go. Dropped rather than forwarded:
+                    // ai-jail always speaks UTF-8 to the terminal.
+                    b'%' => {
+                        self.pending.clear();
+                        self.state = FilterState::Charset;
+                    }
                     b']' | b'P' | b'X' | b'^' | b'_' => {
                         self.pending.clear();
                         self.state = FilterState::String;
@@ -731,6 +1655,13 @@ impl TerminalFilter {
                         self.state = FilterState::Ground;
                     }
                 },
+                // `ESC % / F` designates a multi-byte set; `/` means one
+                // more byte follows. Anything else ends the sequence.
+                FilterState::Charset => {
+                    if b != b'/' {
+                        self.state = FilterState::Ground;
+                    }
+                }
                 FilterState::Csi => {
                     self.pending.push(b);
                     if (0x40..=0x7e).contains(&b) {
@@ -739,7 +1670,10 @@ impl TerminalFilter {
                             .get(2)
                             .copied()
                             .filter(|p| matches!(p, b'>' | b'<' | b'?'));
-                        if !csi_final_forwardable(b, prefix) && b != b'n' {
+                        if !csi_final_forwardable(b, prefix)
+                            && b != b'n'
+                            && !contains_appearance_mode(&self.pending)
+                        {
                             out.extend_from_slice(&self.pending);
                         }
                         self.pending.clear();
@@ -792,6 +1726,10 @@ const OSC_MAX_LEN: usize = 1 << 20;
 /// forwarded.
 const OSC_FORWARD_CMDS: &[&[u8]] = &[b"0", b"1", b"2", b"52"];
 
+/// Longest window title (in bytes) forwarded without
+/// `--terminal-passthrough`; longer ones are dropped.
+const OSC_TITLE_MAX_LEN: usize = 1024;
+
 /// Where the OSC scanner is within a (possibly read-spanning) sequence.
 enum OscState {
     /// Not inside a candidate sequence.
@@ -802,6 +1740,9 @@ enum OscState {
     Body,
     /// Saw `ESC` in the body — maybe the start of an ST (`ESC \`).
     BodyEsc,
+    /// Ignore DCS bodies, except one exact tmux-wrapped OSC 11 query.
+    Dcs,
+    DcsEsc,
 }
 
 /// Streaming extractor for OSC sequences that vt100 drops.
@@ -816,19 +1757,32 @@ enum OscState {
 ///
 /// State persists across reads on purpose: a base64 OSC 52 selection
 /// can easily exceed a single 8 KiB read, so a stateless per-read scan
-/// (like [`forward_terminal_queries`]) would miss split sequences.
+/// (like [`forward_csi_matching`]) would miss split sequences.
+///
+/// Without `--terminal-passthrough` window titles are rebuilt by
+/// [`OscForwarder::sanitized_title`]. `--terminal-appearance` additionally
+/// admits only the exact OSC 11 query; clipboard and other color commands
+/// remain blocked.
 struct OscForwarder {
     state: OscState,
     buf: Vec<u8>,
-    enabled: bool,
+    passthrough: bool,
+    appearance: bool,
+    appearance_query_sent: bool,
 }
+const TMUX_APPEARANCE_QUERY: &[u8] = b"\x1bPtmux;\x1b\x1b]11;?\x07\x1b\\";
 
 impl OscForwarder {
-    fn new(enabled: bool) -> Self {
+    fn new(passthrough: bool, appearance: bool) -> Self {
         Self {
             state: OscState::Ground,
             buf: Vec::new(),
-            enabled,
+            passthrough,
+            // Passthrough is the broader opt-in; keeping the narrow DCS
+            // appearance filter active alongside it swallows tmux-wrapped
+            // OSC 52 clipboard writes on the alternate screen (#274).
+            appearance: appearance && !passthrough,
+            appearance_query_sent: false,
         }
     }
 
@@ -838,12 +1792,57 @@ impl OscForwarder {
     }
 
     /// Forward the captured sequence only if its OSC command number is
-    /// in the allowlist; always reset afterwards.
+    /// in the allowlist (with passthrough) or it is a safe window title
+    /// (without); always reset afterwards.
     fn flush(&mut self, fd: i32) {
-        if self.enabled && Self::is_forwardable(&self.buf) {
+        if self.passthrough {
+            if Self::is_forwardable(&self.buf) {
+                write_all_raw(fd, &self.buf);
+            }
+        } else if self.appearance && Self::is_appearance_query(&self.buf) {
             write_all_raw(fd, &self.buf);
+            self.appearance_query_sent = true;
+        } else if let Some(title) = Self::sanitized_title(&self.buf) {
+            write_all_raw(fd, &title);
         }
         self.reset();
+    }
+
+    fn take_appearance_query(&mut self) -> bool {
+        std::mem::take(&mut self.appearance_query_sent)
+    }
+
+    fn is_appearance_query(seq: &[u8]) -> bool {
+        matches!(seq, b"\x1b]11;?\x07" | b"\x1b]11;?\x1b\\")
+    }
+
+    /// A complete OSC 0/1/2 (set icon name / window title) rebuilt as
+    /// `ESC ] <cmd> ; <text> BEL`, or `None` unless the text is valid
+    /// UTF-8 of at most [`OSC_TITLE_MAX_LEN`] bytes with no C0, DEL or
+    /// C1 control. Setting a title is display-only; reading one back
+    /// (`CSI 21 t`) is a query and stays filtered.
+    fn sanitized_title(buf: &[u8]) -> Option<Vec<u8>> {
+        let body = buf.strip_prefix(b"\x1b]")?;
+        let body = body
+            .strip_suffix(b"\x07")
+            .or_else(|| body.strip_suffix(b"\x1b\\"))?;
+        let sep = body.iter().position(|&b| b == b';')?;
+        let (cmd, text) = (&body[..sep], &body[sep + 1..]);
+        if !matches!(cmd, b"0" | b"1" | b"2") || text.len() > OSC_TITLE_MAX_LEN
+        {
+            return None;
+        }
+        let text = std::str::from_utf8(text).ok()?;
+        if text.chars().any(char::is_control) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(body.len() + 3);
+        out.extend_from_slice(b"\x1b]");
+        out.extend_from_slice(cmd);
+        out.push(b';');
+        out.extend_from_slice(text.as_bytes());
+        out.push(0x07);
+        Some(out)
     }
 
     /// Inspect a captured `ESC ] <cmd> (;|terminator) …` buffer and
@@ -894,6 +1893,9 @@ impl OscForwarder {
                 if b == b']' {
                     self.buf.push(b);
                     self.state = OscState::Body;
+                } else if b == b'P' && self.appearance {
+                    self.buf.push(b);
+                    self.state = OscState::Dcs;
                 } else if b == 0x1b {
                     // Another ESC — keep waiting for the ']'.
                     self.buf.clear();
@@ -930,6 +1932,26 @@ impl OscForwarder {
                 } else {
                     // Stray ESC, not a terminator: malformed, drop.
                     self.reset();
+                }
+            }
+            OscState::Dcs | OscState::DcsEsc => {
+                if matches!(self.state, OscState::DcsEsc) && b == b'\\' {
+                    if self.buf.len() < TMUX_APPEARANCE_QUERY.len() {
+                        self.buf.push(b);
+                    }
+                    if self.buf == TMUX_APPEARANCE_QUERY {
+                        write_all_raw(fd, &self.buf);
+                    }
+                    self.reset();
+                } else {
+                    if self.buf.len() < TMUX_APPEARANCE_QUERY.len() {
+                        self.buf.push(b);
+                    }
+                    self.state = if b == 0x1b {
+                        OscState::DcsEsc
+                    } else {
+                        OscState::Dcs
+                    };
                 }
             }
         }
@@ -1039,23 +2061,36 @@ pub fn run_with_config(
     resize_redraw_key: Option<&[u8]>,
     config: &crate::config::Config,
     status_bar: bool,
-) -> Result<i32, String> {
+    spawn_bracket: &mut dyn crate::signals::SpawnBracket,
+) -> Result<crate::exit_reason::ChildStatus, String> {
+    let supervision_gate = crate::signals::wrap_supervised_command(cmd)?;
     run_with_passthrough(
         pty,
         cmd,
         resize_redraw_key,
         config.terminal_passthrough_enabled(),
+        config.terminal_appearance_enabled(),
         status_bar,
+        supervision_gate,
+        spawn_bracket,
     )
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the spawn bracket is the eighth; the flags beside it are \
+              read once here, so a struct would only rename them"
+)]
 fn run_with_passthrough(
     pty: Pty,
     cmd: &mut std::process::Command,
     resize_redraw_key: Option<&[u8]>,
     terminal_passthrough: bool,
+    terminal_appearance: bool,
     status_bar: bool,
-) -> Result<i32, String> {
+    supervision_gate: crate::signals::SupervisionGate,
+    spawn_bracket: &mut dyn crate::signals::SpawnBracket,
+) -> Result<crate::exit_reason::ChildStatus, String> {
     use std::os::unix::process::CommandExt;
 
     let (rows, cols) = real_term_size().unwrap_or((24, 80));
@@ -1081,26 +2116,31 @@ fn run_with_passthrough(
     // Reserve a row only when the status overlay is active.
     set_initial_size(&master, if status_bar { rows - 1 } else { rows }, cols);
 
-    // Enter raw mode on real stdin
-    let saved = enter_raw_mode()?;
-    let raw_mode_guard = RawModeGuard::new(saved);
+    // Only interactive stdin needs raw mode. A pipe/file stays inherited by
+    // the child, including its natural EOF, while output still uses the PTY.
+    let stdin_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+    let mut raw_mode_guard = if stdin_is_tty {
+        Some(RawModeGuard::new(enter_raw_mode()?))
+    } else {
+        None
+    };
 
-    // Configure child to use PTY slave as stdin/stdout/stderr
+    // Configure terminal stdio without replacing redirected stdin.
     let slave_raw = slave.as_raw_fd();
     unsafe {
         cmd.pre_exec(move || {
             if nix::libc::setsid() == -1 {
                 return Err(std::io::Error::last_os_error());
             }
-            if nix::libc::ioctl(
-                slave_raw,
-                nix::libc::TIOCSCTTY as nix::libc::c_ulong,
-                0,
-            ) == -1
-            {
+            // `ioctl`'s request argument is `c_ulong` on glibc and
+            // macOS but `c_int` on musl; `as _` lets the cast follow
+            // whichever the target libc declares.
+            if nix::libc::ioctl(slave_raw, nix::libc::TIOCSCTTY as _, 0) == -1 {
                 return Err(std::io::Error::last_os_error());
             }
-            nix::libc::dup2(slave_raw, 0);
+            if stdin_is_tty {
+                nix::libc::dup2(slave_raw, 0);
+            }
             nix::libc::dup2(slave_raw, 1);
             nix::libc::dup2(slave_raw, 2);
             if slave_raw > 2 {
@@ -1111,12 +2151,10 @@ fn run_with_passthrough(
     }
 
     // Spawn child
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to start sandbox: {e}"))?;
+    let child =
+        crate::signals::spawn_supervised(cmd, supervision_gate, spawn_bracket)?;
 
     let pid = child.id() as i32;
-    crate::signals::set_child_pid(pid);
     MASTER_FD.store(master_raw, Ordering::SeqCst);
     STATUS_BAR_ACTIVE.store(status_bar, Ordering::SeqCst);
 
@@ -1126,11 +2164,15 @@ fn run_with_passthrough(
     // Run IO loop (blocks until child exits / master HUP)
     io_loop(
         &master,
-        rows,
-        cols,
+        (rows, cols),
         resize_redraw_key,
         terminal_passthrough,
+        terminal_appearance,
         status_bar,
+        raw_mode_guard.as_mut().map(|terminal| InteractiveChild {
+            pid: Pid::from_raw(pid),
+            terminal,
+        }),
     );
 
     // Clean up
@@ -1140,12 +2182,12 @@ fn run_with_passthrough(
     drop(raw_mode_guard);
 
     // Wait for child
-    let exit_code = crate::signals::wait_child(pid);
+    let status = crate::signals::wait_child_status(pid);
 
     // Prevent double-wait
     std::mem::forget(child);
 
-    Ok(exit_code)
+    Ok(status)
 }
 
 fn real_term_size() -> Option<(u16, u16)> {
@@ -1166,6 +2208,212 @@ fn real_term_size() -> Option<(u16, u16)> {
 
 #[cfg(test)]
 mod tests {
+    /// Start `script` under `sh` and wait until `take_child_stop` reports a
+    /// stop or two seconds pass.
+    fn wait_for_stop(child: &std::process::Child) -> bool {
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if super::take_child_stop(nix::unistd::Pid::from_raw(
+                child.id() as i32
+            )) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    }
+
+    #[test]
+    fn take_child_stop_sees_a_self_stopped_child_once() {
+        // A TUI's Ctrl-Z stops the child with SIGSTOP; SIGTSTP would be
+        // discarded because the child's process group is orphaned.
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "kill -STOP $$; exit 7"])
+            .spawn()
+            .unwrap();
+        assert!(wait_for_stop(&child), "stop not reported");
+        assert!(
+            !super::take_child_stop(nix::unistd::Pid::from_raw(
+                child.id() as i32
+            )),
+            "one stop must be reported once"
+        );
+        unsafe {
+            nix::libc::kill(child.id() as i32, nix::libc::SIGCONT);
+        }
+        // The stop check never reaps, so the real exit status survives.
+        assert_eq!(child.wait().unwrap().code(), Some(7));
+    }
+
+    #[test]
+    fn take_child_stop_never_reaps_an_exited_child() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 3"])
+            .spawn()
+            .unwrap();
+        assert!(!wait_for_stop(&child), "exit reported as a stop");
+        assert_eq!(child.wait().unwrap().code(), Some(3));
+    }
+
+    #[test]
+    #[ignore = "standalone subprocess for PTY job-control tests"]
+    fn foreground_job_fixture() {
+        use super::*;
+
+        if std::env::var_os("PTY_TEST_BINARY").is_none() {
+            return;
+        }
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let mut child = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf 'PTY_CHILD_READY\\n'; IFS= read -r input; \
+                 kill -STOP $$; printf 'PTY_CHILD_RESUMED:%s\\n' \"$input\"; exit 7",
+            ])
+            .stdin(pty.slave.try_clone().unwrap())
+            .stdout(pty.slave.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        drop(pty.slave);
+        let mut mode = RawModeGuard::new(enter_raw_mode().unwrap());
+        io_loop(
+            &pty.master,
+            (24, 80),
+            None,
+            false,
+            false,
+            false,
+            Some(InteractiveChild {
+                pid: Pid::from_raw(child.id() as i32),
+                terminal: &mut mode,
+            }),
+        );
+        assert_eq!(child.wait().unwrap().code(), Some(7));
+    }
+
+    fn check_foreground_job(direct: bool) {
+        use nix::poll::{PollFd, PollFlags, poll};
+        use nix::sys::termios::{LocalFlags, tcgetattr};
+        use std::io::{Read, Write};
+        use std::os::fd::AsFd;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Child, Command};
+        use std::time::{Duration, Instant};
+
+        struct Shell(Child);
+        impl Drop for Shell {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-i")
+            .env_clear()
+            .env("TERM", "xterm")
+            .env("LC_ALL", "C")
+            .env("PS1", "PTY_DRIVER> ")
+            .env("PTY_TEST_BINARY", std::env::current_exe().unwrap())
+            .stdin(pty.slave.try_clone().unwrap())
+            .stdout(pty.slave.try_clone().unwrap())
+            .stderr(pty.slave);
+        // SAFETY: the forked child only creates a session and acquires
+        // its own fixture terminal before exec.
+        unsafe {
+            command.pre_exec(|| {
+                nix::unistd::setsid()?;
+                if nix::libc::ioctl(
+                    nix::libc::STDIN_FILENO,
+                    nix::libc::TIOCSCTTY as _,
+                    0,
+                ) < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let _shell = Shell(command.spawn().unwrap());
+        let mut terminal = std::fs::File::from(pty.master);
+        let saved = tcgetattr(&terminal).unwrap();
+        let read_until = |terminal: &mut std::fs::File, expected: &str| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut transcript = Vec::new();
+            let mut bytes = [0; 4096];
+            while Instant::now() < deadline {
+                let mut fds =
+                    [PollFd::new(terminal.as_fd(), PollFlags::POLLIN)];
+                if poll(&mut fds, 100_u16).unwrap() == 0 {
+                    continue;
+                }
+                let count = terminal.read(&mut bytes).unwrap();
+                transcript.extend_from_slice(&bytes[..count]);
+                if transcript
+                    .windows(expected.len())
+                    .any(|w| w == expected.as_bytes())
+                {
+                    return;
+                }
+            }
+            panic!(
+                "expected {expected:?}, got {:?}",
+                String::from_utf8_lossy(&transcript)
+            );
+        };
+        read_until(&mut terminal, "PTY_DRIVER> ");
+        let command = if direct {
+            "\"$PTY_TEST_BINARY\" --ignored --exact pty::tests::foreground_job_fixture --nocapture\n"
+        } else {
+            "sh -c '\"$PTY_TEST_BINARY\" --ignored --exact pty::tests::foreground_job_fixture --nocapture; :'\n"
+        };
+        terminal.write_all(command.as_bytes()).unwrap();
+        read_until(&mut terminal, "PTY_CHILD_READY");
+        assert!(
+            !tcgetattr(&terminal)
+                .unwrap()
+                .local_flags
+                .contains(LocalFlags::ISIG)
+        );
+
+        terminal.write_all(b"pause\n").unwrap();
+        if !direct {
+            read_until(&mut terminal, "PTY_CHILD_RESUMED:pause");
+            return;
+        }
+        read_until(&mut terminal, "PTY_DRIVER> ");
+        // The shell's line editor can change ECHO and ICANON while waiting
+        // for input. ISIG distinguishes its input mode from proxy raw mode.
+        let mode_bits = LocalFlags::ISIG;
+        assert_eq!(
+            tcgetattr(&terminal).unwrap().local_flags & mode_bits,
+            saved.local_flags & mode_bits
+        );
+
+        terminal.write_all(b"bg\n").unwrap();
+        read_until(&mut terminal, "PTY_DRIVER> ");
+        assert_eq!(
+            tcgetattr(&terminal).unwrap().local_flags & mode_bits,
+            saved.local_flags & mode_bits
+        );
+
+        terminal.write_all(b"fg\n").unwrap();
+        read_until(&mut terminal, "PTY_CHILD_RESUMED:pause");
+    }
+
+    #[test]
+    fn foreground_job_returns_terminal_to_shell() {
+        check_foreground_job(true);
+    }
+
+    #[test]
+    fn waiting_wrapper_resumes_child_without_suspending_the_shell_job() {
+        check_foreground_job(false);
+    }
+
     #[test]
     fn vt100_screen_tracks_content() {
         let mut parser = vt100::Parser::new(24, 80, 0);
@@ -1283,12 +2531,12 @@ mod tests {
     }
 
     use super::ends_at_ground_state;
-    use super::forward_terminal_queries;
+    use super::{csi_final_forwardable, forward_csi_matching};
     use std::os::unix::io::AsRawFd;
 
     fn capture_kbd_forward(data: &[u8]) -> Vec<u8> {
         let (r, w) = nix::unistd::pipe().unwrap();
-        forward_terminal_queries(w.as_raw_fd(), data);
+        forward_csi_matching(w.as_raw_fd(), data, csi_final_forwardable);
         drop(w);
         let mut out = vec![0u8; 256];
         let n = nix::unistd::read(r.as_raw_fd(), &mut out).unwrap_or(0);
@@ -1299,7 +2547,7 @@ mod tests {
     fn capture_kbd_forward_enabled(data: &[u8], enabled: bool) -> Vec<u8> {
         let (r, w) = nix::unistd::pipe().unwrap();
         if enabled {
-            forward_terminal_queries(w.as_raw_fd(), data);
+            forward_csi_matching(w.as_raw_fd(), data, csi_final_forwardable);
         }
         drop(w);
         let mut out = vec![0u8; 256];
@@ -1379,9 +2627,10 @@ mod tests {
 
     #[test]
     fn unrelated_csi_finals_not_forwarded() {
-        // SGR (m), cursor home (H), erase (J), DSR (n) stay swallowed —
-        // vt100 reconstructs the screen for those, and forwarding a DSR
-        // cursor-position request would race the real terminal's cursor.
+        // SGR (m), cursor home (H), erase (J), DSR (n) stay swallowed.
+        // vt100 reconstructs drawing commands. Forwarding CSI 6 n would
+        // race the cursor the proxy draws on the real terminal. The
+        // child is answered from the vt100 cursor in `cursor_replies`.
         assert!(capture_kbd_forward(b"\x1b[31m").is_empty());
         assert!(capture_kbd_forward(b"\x1b[6n").is_empty());
         assert!(capture_kbd_forward(b"\x1b[2J").is_empty());
@@ -1407,7 +2656,7 @@ mod tests {
 
     fn capture_osc52(chunks: &[&[u8]]) -> Vec<u8> {
         let (r, w) = nix::unistd::pipe().unwrap();
-        let mut fwd = super::OscForwarder::new(true);
+        let mut fwd = super::OscForwarder::new(true, false);
         for chunk in chunks {
             fwd.feed(w.as_raw_fd(), chunk);
         }
@@ -1504,14 +2753,587 @@ mod tests {
         assert!(capture_osc52(&[&seq]).is_empty());
     }
 
-    #[test]
-    fn osc_title_and_clipboard_denied_without_passthrough() {
+    fn capture_filtered_osc(chunks: &[&[u8]]) -> Vec<u8> {
         let (r, w) = nix::unistd::pipe().unwrap();
-        let mut fwd = super::OscForwarder::new(false);
-        fwd.feed(w.as_raw_fd(), b"\x1b]2;title\x07\x1b]52;c;data\x07");
+        let mut fwd = super::OscForwarder::new(false, false);
+        for chunk in chunks {
+            fwd.feed(w.as_raw_fd(), chunk);
+        }
         drop(w);
-        let mut out = [0; 1];
-        assert_eq!(nix::unistd::read(r.as_raw_fd(), &mut out).unwrap_or(0), 0);
+        let mut out = vec![0u8; 8192];
+        let n = nix::unistd::read(r.as_raw_fd(), &mut out).unwrap_or(0);
+        out.truncate(n);
+        out
+    }
+
+    #[test]
+    fn osc_clipboard_denied_and_title_kept_without_passthrough() {
+        let out = capture_filtered_osc(&[
+            b"\x1b]2;title\x07\x1b]52;c;data\x07\x1b]52;c;?\x07",
+        ]);
+        assert_eq!(out, b"\x1b]2;title\x07");
+    }
+
+    #[test]
+    fn osc_color_query_denied_without_passthrough() {
+        assert!(capture_filtered_osc(&[b"\x1b]11;?\x07"]).is_empty());
+    }
+
+    #[test]
+    fn osc_title_without_passthrough_is_rebuilt_with_bel() {
+        assert_eq!(capture_filtered_osc(&[b"\x1b]0;a\x1b\\"]), b"\x1b]0;a\x07");
+        assert_eq!(
+            capture_filtered_osc(&[b"\x1b]1;", b"icon\x07"]),
+            b"\x1b]1;icon\x07"
+        );
+        let utf8 = "\x1b]0;\u{2733} Claude Code\x07";
+        assert_eq!(capture_filtered_osc(&[utf8.as_bytes()]), utf8.as_bytes());
+    }
+
+    #[test]
+    fn osc_title_without_passthrough_drops_unsafe_text() {
+        // C0 control, DEL, a C1 control encoded as UTF-8, invalid UTF-8.
+        for seq in [
+            &b"\x1b]0;a\x08b\x07"[..],
+            b"\x1b]0;a\x7fb\x07",
+            b"\x1b]0;a\xc2\x9bb\x07",
+            b"\x1b]0;a\xffb\x07",
+        ] {
+            assert!(capture_filtered_osc(&[seq]).is_empty(), "{seq:?}");
+        }
+        let mut long = b"\x1b]2;".to_vec();
+        long.extend(std::iter::repeat_n(b'x', super::OSC_TITLE_MAX_LEN + 1));
+        long.push(0x07);
+        assert!(capture_filtered_osc(&[&long]).is_empty());
+    }
+
+    #[test]
+    fn utf8_encoded_c1_controls_are_dropped() {
+        // A terminal that honours UTF-8 C1 acts on `c2 9b` (U+009B CSI)
+        // exactly like the raw 8-bit form the filter already drops, so
+        // the encoded form goes too — including across feed chunks.
+        let mut filter = super::TerminalFilter::new();
+        assert!(filter.feed(b"\xc2").is_empty());
+        // The pair is dropped; the would-be CSI body is literal text.
+        assert_eq!(filter.feed(b"\x9b[6n"), b"[6n");
+        for seq in [&b"\xc2\x80"[..], b"\xc2\x85", b"\xc2\x9f"] {
+            assert!(filter.feed(seq).is_empty(), "{seq:?}");
+        }
+        // Legitimate `c2` characters (U+00A0 and friends) pass, and the
+        // banner block characters (E2 96 90..9F) are untouched.
+        let mut filter = super::TerminalFilter::new();
+        assert_eq!(filter.feed(b"\xc2\xa0"), b"\xc2\xa0");
+        assert_eq!(filter.feed("▐".as_bytes()), "▐".as_bytes());
+        // A held `c2` with no continuation is lone data: emitted as-is
+        // once the next byte proves the sequence truncated.
+        let mut filter = super::TerminalFilter::new();
+        assert!(filter.feed(b"\xc2").is_empty());
+        assert_eq!(filter.feed(b"x"), b"\xc2x");
+    }
+
+    #[test]
+    fn utf8_encoded_c1_after_lone_lead_or_esc_is_dropped() {
+        // Consecutive 0xc2 lead bytes: the second lead must be held rather
+        // than treated as plain character data.
+        let mut filter = super::TerminalFilter::new();
+        assert_eq!(filter.feed(b"\xc2\xc2\x9b6n"), b"\xc26n");
+
+        // Same sequence split byte-by-byte across reads.
+        let mut filter = super::TerminalFilter::new();
+        let mut out = Vec::new();
+        for &byte in b"\xc2\xc2\x9b6n" {
+            out.extend_from_slice(&filter.feed(&[byte]));
+        }
+        assert_eq!(out, b"\xc26n");
+
+        // Runs of lone 0xc2 leads: drop only a trailing encoded C1, keep
+        // legitimate non-C1 continuations (e.g. U+00A0).
+        let mut filter = super::TerminalFilter::new();
+        assert_eq!(filter.feed(b"\xc2\xc2\xc2\x9d"), b"\xc2\xc2");
+        let mut filter = super::TerminalFilter::new();
+        assert_eq!(filter.feed(b"\xc2\xc2\xc2\xa0"), b"\xc2\xc2\xc2\xa0");
+
+        // A lone ESC before 0xc2 returns to Ground and must still hold 0xc2.
+        let mut filter = super::TerminalFilter::new();
+        assert_eq!(filter.feed(b"\x1b\xc2\x9b6n"), b"\x1b6n");
+        let mut filter = super::TerminalFilter::new();
+        assert_eq!(filter.feed(b"\x1b\xc2\xa0"), b"\x1b\xc2\xa0");
+    }
+
+    /// Run child-output chunks through the real IO-loop rendering path.
+    fn rendered_appearance(
+        passthrough: bool,
+        appearance: bool,
+        chunks: &[&[u8]],
+    ) -> Vec<u8> {
+        let (master_r, master_w) = nix::unistd::pipe().unwrap();
+        let (out_r, out_w) = nix::unistd::pipe().unwrap();
+        let mut io = super::IoLoop::new(
+            master_w.as_raw_fd(),
+            24,
+            80,
+            None,
+            passthrough,
+            appearance,
+            false,
+        );
+        io.stdout = out_w.as_raw_fd();
+        for chunk in chunks {
+            let _ = io.handle_master_read(chunk);
+        }
+        drop(out_w);
+        drop((master_r, master_w));
+        let mut out = vec![0u8; 8192];
+        let n = nix::unistd::read(out_r.as_raw_fd(), &mut out).unwrap_or(0);
+        out.truncate(n);
+        out
+    }
+
+    fn rendered_output(passthrough: bool, chunk: &[u8]) -> Vec<u8> {
+        rendered_appearance(passthrough, false, &[chunk])
+    }
+
+    fn count(haystack: &[u8], needle: &[u8]) -> usize {
+        haystack
+            .windows(needle.len())
+            .filter(|w| *w == needle)
+            .count()
+    }
+
+    #[test]
+    fn modify_other_keys_reset_on_the_alt_screen_reaches_the_terminal() {
+        // #301: Claude Code enables modifyOtherKeys on the primary screen
+        // and resets it on the alt screen. The reset must reach the host
+        // with or without passthrough, or tmux stays in `Ext 2`.
+        for passthrough in [false, true] {
+            let out = rendered_appearance(
+                passthrough,
+                false,
+                &[b"\x1b[>4;2m", b"\x1b[?1049h", b"\x1b[>4m", b"\x1b[?1049l"],
+            );
+            assert_eq!(count(&out, b"\x1b[>4;2m"), 1, "{out:?}");
+            assert_eq!(count(&out, b"\x1b[>4m"), 1, "{out:?}");
+            let set = out.windows(7).position(|w| w == b"\x1b[>4;2m");
+            let reset = out.windows(5).position(|w| w == b"\x1b[>4m");
+            assert!(set < reset, "reset must follow the set: {out:?}");
+        }
+        // The same reset inside the chunk that leaves the alt screen.
+        let out = rendered_appearance(
+            false,
+            false,
+            &[b"\x1b[?1049h\x1b[>4;2m", b"\x1b[>4m\x1b[?1049l"],
+        );
+        assert_eq!(count(&out, b"\x1b[>4;2m"), 1, "{out:?}");
+        assert_eq!(count(&out, b"\x1b[>4m"), 1, "{out:?}");
+    }
+
+    #[test]
+    fn alt_screen_forwarding_keeps_queries_behind_passthrough() {
+        // Only the reply-less key-modifier resource is forwarded without
+        // passthrough: the kitty protocol and capability queries are not.
+        let out = rendered_appearance(
+            false,
+            false,
+            &[b"\x1b[?1049h", b"\x1b[>1u\x1b[>q\x1b[c\x1b[>4;1m"],
+        );
+        for seq in [&b"\x1b[>1u"[..], b"\x1b[>q", b"\x1b[c"] {
+            assert_eq!(count(&out, seq), 0, "{seq:?} leaked: {out:?}");
+        }
+        assert_eq!(count(&out, b"\x1b[>4;1m"), 1, "{out:?}");
+    }
+
+    #[test]
+    fn alt_screen_transition_restores_input_modes_on_the_outer_terminal() {
+        // omp's picker enables mouse tracking inside the alternate screen and
+        // disables it as it leaves. The transition drops the raw chunk and
+        // re-renders, so the disables have to come from the mode diff (#237).
+        let out = rendered_appearance(
+            false,
+            false,
+            &[
+                b"\x1b[?1000h\x1b[?1003h\x1b[?1006h\x1b[?1049h",
+                b"\x1b[?1006l\x1b[?1003l\x1b[?1000l\x1b[?1049l",
+            ],
+        );
+        // vt100 keeps one mouse protocol, so `?1003l` (which turns every
+        // tracking mode off) and the encoding reset are what the diff emits.
+        for seq in [&b"\x1b[?1003l"[..], b"\x1b[?1006l"] {
+            assert!(
+                out.windows(seq.len()).any(|w| w == seq),
+                "missing {:?} in {out:?}",
+                String::from_utf8_lossy(seq)
+            );
+        }
+    }
+
+    #[test]
+    fn appearance_default_blocks_queries_and_mode_on_both_screens() {
+        for prefix in [&b""[..], b"\x1b[?1049h"] {
+            let mut child = prefix.to_vec();
+            child.extend_from_slice(
+                b"\x1b]11;?\x07\x1b[?2031$p\x1b[?2031h\x1b[?2031l",
+            );
+            let out = rendered_appearance(false, false, &[&child]);
+            assert!(!out.windows(4).any(|w| w == b"11;?"), "{out:?}");
+            assert!(!out.windows(4).any(|w| w == b"2031"), "{out:?}");
+        }
+        // Existing raw passthrough is not restricted by this new option.
+        assert_eq!(
+            rendered_appearance(
+                true,
+                false,
+                &[b"\x1b]11;?\x07\x1b[?2031$p\x1b[?2031h"],
+            ),
+            b"\x1b]11;?\x07\x1b[?2031$p\x1b[?2031h"
+        );
+    }
+
+    #[test]
+    fn appearance_forwards_exact_query_and_mode_across_reads() {
+        for prefix in [&b""[..], b"\x1b[?1049h"] {
+            let out = rendered_appearance(
+                false,
+                true,
+                &[
+                    prefix,
+                    b"\x1b]11;",
+                    b"?\x1b",
+                    b"\\\x1b[?20",
+                    b"31h\x1b[?2031",
+                    b"l",
+                ],
+            );
+            assert_eq!(
+                out.windows(b"\x1b]11;?\x1b\\".len())
+                    .filter(|w| *w == b"\x1b]11;?\x1b\\")
+                    .count(),
+                1,
+                "{out:?}"
+            );
+            for mode in [b"\x1b[?2031h", b"\x1b[?2031l"] {
+                assert_eq!(
+                    out.windows(mode.len()).filter(|w| *w == mode).count(),
+                    1,
+                    "{out:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn appearance_decrqm_query_and_report_are_exact_and_split_safe() {
+        for prefix in [&b""[..], b"\x1b[?1049h"] {
+            let out = rendered_appearance(
+                false,
+                true,
+                &[prefix, b"\x1b[?20", b"31$", b"p"],
+            );
+            assert_eq!(
+                out.windows(b"\x1b[?2031$p".len())
+                    .filter(|w| *w == b"\x1b[?2031$p")
+                    .count(),
+                1,
+                "{out:?}"
+            );
+        }
+        let (read, write) = nix::unistd::pipe().unwrap();
+        let mut appearance = super::TerminalAppearance::new(true);
+        for &b in b"\x1b[?2031$p" {
+            appearance.child_byte(write.as_raw_fd(), b);
+        }
+        assert!(appearance.host_input(b"\x1b[?2031;").is_empty());
+        assert_eq!(appearance.host_input(b"2$y"), b"\x1b[?2031;2$y");
+        assert!(appearance.host_input(b"\x1b[?2031;2$y").is_empty());
+        assert!(appearance.host_input(b"\x1b[?999;2$y").is_empty());
+        for &b in b"\x1b[?2031$p" {
+            appearance.child_byte(write.as_raw_fd(), b);
+        }
+        assert_eq!(appearance.host_input(b"\x1b[?2031;0$y"), b"\x1b[?2031;0$y");
+        drop(write);
+        let mut buf = [0u8; 64];
+        let n = nix::unistd::read(read.as_raw_fd(), &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"\x1b[?2031$p\x1b[?2031$p");
+    }
+
+    #[test]
+    fn appearance_does_not_admit_other_color_clipboard_or_mode_controls() {
+        let out = rendered_appearance(
+            false,
+            true,
+            &[
+                b"\x1b]10;?\x07\x1b]12;?\x07\x1b]52;c;?\x07",
+                b"\x1b]11;?junk\x07\x1b]11;rgb:ff/ff/ff\x07",
+                b"\x1b[?02031h\x1b[?25;2031h\x1b[?2031;1h",
+                b"\x1b[?02031$p\x1b[?25;2031$p\x9b?2031hvisible",
+            ],
+        );
+        assert!(!out.windows(3).any(|w| w == b"]10" || w == b"]12"));
+        assert!(!out.windows(3).any(|w| w == b"]52" || w == b"]11"));
+        assert!(!out.windows(4).any(|w| w == b"2031"), "{out:?}");
+        assert!(out.ends_with(b"visible"), "{out:?}");
+    }
+
+    #[test]
+    fn appearance_reply_and_notification_are_split_read_safe() {
+        let mut appearance = super::TerminalAppearance::new(true);
+        assert!(
+            appearance
+                .host_input(b"\x1b]11;rgb:ff/00/00\x07")
+                .is_empty()
+        );
+        appearance.query_sent();
+        assert_eq!(appearance.host_input(b"key\x1b[A"), b"key\x1b[A");
+        assert!(appearance.host_input(b"\x1b]11;rgba:f/0/").is_empty());
+        assert_eq!(
+            appearance.host_input(b"f\x1b\\x"),
+            b"\x1b]11;rgba:f/0/f\x1b\\x"
+        );
+        assert!(
+            appearance
+                .host_input(b"\x1b]11;rgb:aa/bb/cc\x07")
+                .is_empty()
+        );
+        assert!(appearance.host_input(b"\x1b[?997;1n").is_empty());
+        appearance.mode_enabled = true;
+        assert!(appearance.host_input(b"\x1b[?997;").is_empty());
+        assert_eq!(
+            appearance.host_input(b"2n\x1b[?997;1n"),
+            b"\x1b[?997;2n\x1b[?997;1n"
+        );
+        appearance.mode_enabled = false;
+        assert!(appearance.host_input(b"\x1b[?997;1n").is_empty());
+    }
+
+    #[test]
+    fn appearance_drops_unrelated_and_malformed_host_replies() {
+        let mut appearance = super::TerminalAppearance::new(true);
+        appearance.query_sent();
+        appearance.mode_enabled = true;
+        for input in [
+            &b"\x1b]10;rgb:ff/ff/ff\x07"[..],
+            b"\x1b]12;rgb:ff/ff/ff\x1b\\",
+            b"\x1b]52;c;secret\x07",
+            b"\x1b]11;rgb:ff/zz/ff\x07",
+            b"\x1b]11;rgb:ff/ff/ff;extra\x07",
+            b"\x1b[?997;3n",
+            b"\x1b[?997;1;2n",
+            b"\x1b[?999;1n",
+            b"\x1b[?1;2c",
+            b"\x1b[?2031;2$y",
+            b"\x1b[12;34R",
+        ] {
+            assert!(appearance.host_input(input).is_empty(), "{input:?}");
+        }
+        assert_eq!(appearance.host_input(b"\x1b[Bz"), b"\x1b[Bz");
+        assert_eq!(
+            appearance.host_input(b"\x1b]11;rgb:ff/ff/ff\x07"),
+            b"\x1b]11;rgb:ff/ff/ff\x07"
+        );
+    }
+
+    #[test]
+    fn appearance_da1_sentinels_preserve_omp_probe_fifo() {
+        let (read, write) = nix::unistd::pipe().unwrap();
+        let mut appearance = super::TerminalAppearance::new(true);
+        for &b in b"\x1b[?u\x1b[c" {
+            appearance.child_byte(write.as_raw_fd(), b);
+        }
+        // Kitty includes an empty final DA1 parameter.
+        assert_eq!(appearance.host_input(b"\x1b[?62;52;c"), b"\x1b[?62;52;c");
+        appearance.query_sent();
+        for &b in b"\x1b[c\x1b[?2031h" {
+            appearance.child_byte(write.as_raw_fd(), b);
+        }
+        assert!(appearance.host_input(b"\x1b[?1;").is_empty());
+        assert_eq!(
+            appearance.host_input(b"2c\x1b[?997;1n"),
+            b"\x1b[?1;2c\x1b[?997;1n"
+        );
+        assert!(appearance.host_input(b"\x1b[?1;2c").is_empty());
+        drop(write);
+        let mut buf = [0u8; 64];
+        let n = nix::unistd::read(read.as_raw_fd(), &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"\x1b[c\x1b[c\x1b[?2031h");
+    }
+
+    #[test]
+    fn appearance_query_and_reply_round_trip_through_io_loop() {
+        let (master_r, master_w) = nix::unistd::pipe().unwrap();
+        let (out_r, out_w) = nix::unistd::pipe().unwrap();
+        let mut io = super::IoLoop::new(
+            master_w.as_raw_fd(),
+            24,
+            80,
+            None,
+            false,
+            true,
+            false,
+        );
+        io.stdout = out_w.as_raw_fd();
+        let _ = io.handle_master_read(b"\x1b[c\x1b]11;?");
+        let _ = io.handle_master_read(b"\x07\x1b[c\x1b[?2031h");
+        assert!(
+            io.appearance
+                .host_input(b"\x1b[?1;2c\x1b]11;rgb")
+                .starts_with(b"\x1b[?1;2c")
+        );
+        assert_eq!(
+            io.appearance
+                .host_input(b":ffff/0000/0000\x07\x1b[?1;2c\x1b[?997;1n"),
+            b"\x1b]11;rgb:ffff/0000/0000\x07\x1b[?1;2c\x1b[?997;1n"
+        );
+        drop(out_w);
+        drop(master_w);
+        let mut buf = [0u8; 128];
+        let n = nix::unistd::read(out_r.as_raw_fd(), &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"\x1b[c\x1b]11;?\x07\x1b[c\x1b[?2031h");
+        let n = nix::unistd::read(master_r.as_raw_fd(), &mut buf).unwrap_or(0);
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn appearance_keeps_utf8_keys_and_standalone_escape() {
+        let mut appearance = super::TerminalAppearance::new(true);
+        assert_eq!(
+            appearance.host_input(&"▐".as_bytes()[..2]),
+            &"▐".as_bytes()[..2]
+        );
+        assert_eq!(
+            appearance.host_input(&"▐".as_bytes()[2..]),
+            &"▐".as_bytes()[2..]
+        );
+        assert!(appearance.host_input(b"\x1b").is_empty());
+        appearance.host.escape_at =
+            super::Instant::now() - super::Duration::from_millis(101);
+        assert_eq!(appearance.host.flush_escape(), Some(b"\x1b".as_slice()));
+        assert_eq!(appearance.host_input(b"a"), b"a");
+    }
+
+    #[test]
+    fn appearance_preserves_utf8_before_mode_controls() {
+        for prefix in [&b""[..], b"\x1b[?1049h"] {
+            let out = rendered_appearance(
+                false,
+                true,
+                &[
+                    prefix,
+                    &"▐".as_bytes()[..2],
+                    &"▐".as_bytes()[2..],
+                    b"\x1b[?2031h",
+                ],
+            );
+            assert!(out.windows(8).any(|w| w == b"\x1b[?2031h"), "{out:?}");
+        }
+    }
+
+    #[test]
+    fn appearance_releases_incomplete_keyboard_csi_but_holds_replies() {
+        let mut appearance = super::TerminalAppearance::new(true);
+        assert!(appearance.host_input(b"\x1b[").is_empty());
+        appearance.host.escape_at =
+            super::Instant::now() - super::Duration::from_millis(101);
+        assert_eq!(appearance.host.flush_escape(), Some(b"\x1b[".as_slice()));
+        assert_eq!(appearance.host_input(b"x"), b"x");
+        assert!(appearance.host_input(b"\x1b[?997;").is_empty());
+        appearance.host.escape_at =
+            super::Instant::now() - super::Duration::from_millis(101);
+        assert_eq!(appearance.host.flush_escape(), None);
+        assert!(appearance.host_input(b"1n").is_empty());
+    }
+
+    #[test]
+    fn appearance_forwards_only_complete_tmux_color_refresh() {
+        let wrapped = super::TMUX_APPEARANCE_QUERY;
+        for prefix in [&b""[..], b"\x1b[?1049h"] {
+            let out = rendered_appearance(
+                false,
+                true,
+                &[prefix, &wrapped[..9], &wrapped[9..16], &wrapped[16..]],
+            );
+            assert_eq!(
+                out.windows(wrapped.len()).filter(|w| *w == wrapped).count(),
+                1,
+                "{out:?}"
+            );
+            assert_eq!(
+                out.windows(b"\x1b]11;?\x07".len())
+                    .filter(|w| *w == b"\x1b]11;?\x07")
+                    .count(),
+                1,
+                "{out:?}"
+            );
+        }
+        let bad = b"\x1bPtmux;\x1b\x1b]11;?\x07extra\x1b\\";
+        let clipboard = b"\x1bPtmux;\x1b\x1b]52;c;?\x07\x1b\\";
+        let out = rendered_appearance(false, true, &[bad, clipboard]);
+        assert!(
+            !out.windows(4).any(|w| w == b"11;?" || w == b"52;c"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn passthrough_with_appearance_does_not_drop_tmux_wrapped_osc52() {
+        // Regression for #274: enabling terminal_appearance alongside
+        // terminal_passthrough must not activate the narrow DCS filter that
+        // drops tmux-wrapped OSC 52 clipboard writes on the alt screen.
+        let tmux_osc52 = b"\x1bPtmux;\x1b\x1b]52;c;ZGF0YQ==\x07\x1b\\";
+        let expected_osc52 = b"\x1b]52;c;ZGF0YQ==\x07";
+
+        let alt_both = rendered_appearance(
+            true,
+            true,
+            &[b"\x1b[?1049h", &tmux_osc52[..11], &tmux_osc52[11..]],
+        );
+        assert!(
+            alt_both
+                .windows(expected_osc52.len())
+                .any(|w| w == expected_osc52),
+            "alt-screen passthrough+appearance dropped tmux OSC 52: {alt_both:?}"
+        );
+
+        let primary_both = rendered_appearance(true, true, &[tmux_osc52]);
+        assert_eq!(primary_both, tmux_osc52);
+
+        // Negative control: appearance alone still blocks OSC 52.
+        let appearance_only =
+            rendered_appearance(false, true, &[b"\x1b[?1049h", tmux_osc52]);
+        assert!(
+            !appearance_only.windows(4).any(|w| w == b"52;c"),
+            "{appearance_only:?}"
+        );
+    }
+
+    #[test]
+    fn primary_screen_forwards_title_but_not_clipboard_by_default() {
+        let out = rendered_output(
+            false,
+            b"before\x1b]0;my title\x07\x1b]52;c;ZGF0YQ==\x07after",
+        );
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("\x1b]0;my title\x07"), "{text:?}");
+        assert!(!text.contains("]52;"), "{text:?}");
+        assert!(
+            text.contains("before") && text.contains("after"),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn alt_screen_forwards_title_but_not_clipboard_by_default() {
+        let out = rendered_output(
+            false,
+            b"\x1b[?1049h\x1b]2;tui\x07\x1b]52;c;ZGF0YQ==\x07",
+        );
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("\x1b]2;tui\x07"), "{text:?}");
+        assert!(!text.contains("]52;"), "{text:?}");
+    }
+
+    #[test]
+    fn primary_screen_title_passes_through_once_with_passthrough() {
+        let out = rendered_output(true, b"\x1b]0;raw\x07");
+        assert_eq!(out, b"\x1b]0;raw\x07");
     }
 
     #[test]
@@ -1527,8 +3349,9 @@ mod tests {
         let mut filter = super::TerminalFilter::new();
         let out = filter.feed(b"text\x9d52;c;data\x07\x9b?1;2cvisible");
         assert_eq!(out, b"textvisible");
-        assert!(super::looks_like_terminal_reply(b"\x9b12;4R"));
-        assert!(super::looks_like_terminal_reply(b"\x9d52;c;reply\x07"));
+        let mut host = super::TerminalAppearance::new(false);
+        assert!(host.host_input(b"\x9b12;4R").is_empty());
+        assert!(host.host_input(b"\x9d52;c;reply\x07").is_empty());
     }
 
     #[test]
@@ -1583,9 +3406,219 @@ mod tests {
     }
 
     #[test]
+    fn primary_filter_doubled_esc_does_not_leak_osc() {
+        // Advisory-class terminal injection: terminals collapse ESC ESC and
+        // ESC [ ESC into one introducer, so a following OSC would reach the
+        // terminal. The filter must not forward the OSC introducer.
+        for prefix in [&b"\x1b"[..], &b"\x1b["[..]] {
+            let mut f = super::TerminalFilter::new();
+            let mut input = prefix.to_vec();
+            input.extend_from_slice(b"\x1b]52;c;QUJD\x07");
+            let out = f.feed(&input);
+            assert!(
+                !out.windows(3).any(|w| w == b"\x1b]5"),
+                "OSC introducer leaked after {prefix:?}: {out:?}"
+            );
+            // And no raw ] 5 2 payload leaks as text either.
+            assert!(
+                !out.windows(4).any(|w| w == b"]52;"),
+                "OSC payload leaked as text after {prefix:?}: {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn primary_filter_drops_charset_designation() {
+        // Treating a UTF-8 continuation byte as character data is only safe
+        // while the terminal is in UTF-8 mode. `ESC % @` returns it to
+        // ISO 8859-1, where 0x80..=0x9f are C1 controls again — so an agent
+        // could send that, then smuggle a C1 CSI through as the third byte
+        // of a UTF-8 sequence and have the terminal act on it. Dropping the
+        // designation keeps the assumption the filter relies on true.
+        let mut filter = super::TerminalFilter::new();
+        assert_eq!(
+            filter.feed(b"\x1b%@"),
+            b"",
+            "ESC % @ must not reach the terminal"
+        );
+        assert_eq!(
+            filter.feed(b"\x1b%G"),
+            b"",
+            "ESC % G must not reach the terminal"
+        );
+        // `ESC % / F` designates a multi-byte set: three bytes after ESC.
+        assert_eq!(
+            filter.feed(b"\x1b%/4"),
+            b"",
+            "ESC % / F must not reach the terminal"
+        );
+        // Text on either side is untouched.
+        assert_eq!(filter.feed(b"ok\x1b%@done"), b"okdone");
+        // And a lone ESC % mid-stream does not swallow what follows.
+        assert_eq!(filter.feed(b"\x1b%@\xe2\x96\x9c"), b"\xe2\x96\x9c");
+    }
+
+    #[test]
+    fn primary_filter_passes_utf8_block_characters_through() {
+        // U+2590..U+259F encode as E2 96 90..9F: the continuation bytes
+        // coincide with the C1 DCS (0x90), CSI (0x9b), ST (0x9c), OSC
+        // (0x9d) codes. The Claude Code logo is drawn with them and
+        // used to lose whole rows (issue seen on macOS startup).
+        let mut filter = super::TerminalFilter::new();
+        let logo = " ▐\x1b[48;2;0;0;0m▛████▜█\x1b[12G\x1b[1mClaude\x1b[19GCode"
+            .as_bytes();
+        assert_eq!(filter.feed(logo), logo);
+        let row2 = "▝▜\x1b[48;2;0;0;0m█████\x1b[49m█▀\x1b[12GFable".as_bytes();
+        assert_eq!(filter.feed(row2), row2);
+        // Four-byte characters carry 0x9f-style bytes as well.
+        assert_eq!(filter.feed("😀 ok".as_bytes()), "😀 ok".as_bytes());
+    }
+
+    #[test]
+    fn primary_filter_utf8_character_split_across_reads() {
+        let mut filter = super::TerminalFilter::new();
+        assert_eq!(filter.feed(b"\xe2\x96"), b"\xe2\x96");
+        // 0x9c here is the last byte of U+259C, not a C1 ST.
+        assert_eq!(filter.feed(b"\x9c rest"), b"\x9c rest");
+    }
+
+    #[test]
+    fn primary_filter_drops_osc_title_with_utf8_payload_whole() {
+        // OSC 0 with "✳" (E2 9C B3) in the title: the 0x9c continuation
+        // byte used to terminate the string early and leak
+        // "\xb3 Claude Code\x07" to the terminal.
+        let mut filter = super::TerminalFilter::new();
+        let out = filter.feed("\x1b]0;✳ Claude Code\x07after".as_bytes());
+        assert_eq!(out, b"after");
+    }
+
+    #[test]
+    fn primary_filter_c1_after_complete_utf8_char_still_recognized() {
+        // A standalone 0x9d following a finished character is still an
+        // 8-bit OSC introducer and gets stripped up to its terminator.
+        let mut filter = super::TerminalFilter::new();
+        let out = filter.feed(b"\xc3\xa9\x9d0;evil\x07ok");
+        assert_eq!(out, b"\xc3\xa9ok");
+    }
+
+    #[test]
     fn terminal_reply_detection_is_conservative() {
-        assert!(super::looks_like_terminal_reply(b"\x1b[12;4R"));
-        assert!(!super::looks_like_terminal_reply(b"\x1b[A"));
+        let mut host = super::TerminalAppearance::new(false);
+        assert!(host.host_input(b"\x1b[12;4R").is_empty());
+        assert_eq!(host.host_input(b"\x1b[A"), b"\x1b[A");
+    }
+
+    fn cursor_replies(chunks: &[&[u8]], synthesize: bool) -> Vec<u8> {
+        let mut parser = vt100::Parser::new(24, 80, 0);
+        let mut requests = super::CursorRequestParser::default();
+        let mut out = Vec::new();
+        for chunk in chunks {
+            out.extend(super::cursor_replies(
+                &mut parser,
+                &mut requests,
+                chunk,
+                synthesize,
+            ));
+        }
+        out
+    }
+
+    #[test]
+    fn cursor_request_is_answered_from_vt100_origin() {
+        // CSI 6 n at the home position. The report is 1-based.
+        assert_eq!(cursor_replies(&[b"\x1b[6n"], true), b"\x1b[1;1R");
+    }
+
+    #[test]
+    fn cursor_request_uses_position_at_the_request() {
+        // CUP is 1-based. Bytes after the request must not move the
+        // reported position. "ab" leaves the cursor in column 3.
+        assert_eq!(cursor_replies(&[b"\x1b[8;3H\x1b[6n"], true), b"\x1b[8;3R");
+        assert_eq!(cursor_replies(&[b"ab\x1b[6ncd"], true), b"\x1b[1;3R");
+        assert_eq!(
+            cursor_replies(&[b"\x1b[6n\x1b[4;5H\x1b[6n"], true),
+            b"\x1b[1;1R\x1b[4;5R"
+        );
+    }
+
+    #[test]
+    fn cursor_request_ignores_other_status_reports() {
+        // CSI 5 n is device status, not the cursor. Extra digits,
+        // a private prefix, or another parameter are not CSI 6 n.
+        assert!(cursor_replies(&[b"\x1b[5n"], true).is_empty());
+        assert!(cursor_replies(&[b"\x1b[16n"], true).is_empty());
+        assert!(cursor_replies(&[b"\x1b[?6n"], true).is_empty());
+        assert!(cursor_replies(&[b"\x1b[6;1n"], true).is_empty());
+    }
+
+    #[test]
+    fn cursor_request_split_across_reads_is_answered_once() {
+        assert_eq!(
+            cursor_replies(&[b"\x1b[2;4H\x1b[6", b"n"], true),
+            b"\x1b[2;4R"
+        );
+    }
+
+    #[test]
+    fn cursor_request_inside_osc_is_not_a_query() {
+        assert!(cursor_replies(&[b"\x1b]0;\x1b[6n\x07"], true).is_empty());
+        assert_eq!(
+            cursor_replies(&[b"\x1b]0;title\x07\x1b[6n"], true),
+            b"\x1b[1;1R"
+        );
+    }
+
+    #[test]
+    fn cursor_request_stays_silent_when_the_host_answers() {
+        // Primary screen + passthrough forwards the query raw. A second
+        // report from the vt100 model would race that reply. The cursor
+        // still moves, so a later local answer uses that position.
+        let mut parser = vt100::Parser::new(24, 80, 0);
+        let mut requests = super::CursorRequestParser::default();
+        let silent = super::cursor_replies(
+            &mut parser,
+            &mut requests,
+            b"\x1b[3;3H\x1b[6n",
+            false,
+        );
+        assert!(silent.is_empty());
+        let answered =
+            super::cursor_replies(&mut parser, &mut requests, b"\x1b[6n", true);
+        assert_eq!(answered, b"\x1b[3;3R");
+    }
+
+    #[test]
+    fn child_pty_receives_the_cursor_report() {
+        let (read, write) = nix::unistd::pipe().unwrap();
+        let mut io = super::IoLoop::new(
+            write.as_raw_fd(),
+            24,
+            80,
+            None,
+            false,
+            false,
+            false,
+        );
+        let _ = io.handle_master_read(b"\x1b[4;2H\x1b[6n");
+        drop(write);
+        let mut buf = [0u8; 32];
+        let n = nix::unistd::read(read.as_raw_fd(), &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"\x1b[4;2R");
+    }
+
+    #[test]
+    fn host_answers_cursor_only_on_primary_passthrough() {
+        assert!(super::host_answers_cursor_request(true, false, false));
+        assert!(!super::host_answers_cursor_request(false, false, false));
+        assert!(!super::host_answers_cursor_request(true, true, true));
+        assert!(!super::host_answers_cursor_request(true, false, true));
+        assert!(!super::host_answers_cursor_request(true, true, false));
+    }
+
+    #[test]
+    fn primary_filter_drops_cursor_position_request() {
+        let mut filter = super::TerminalFilter::new();
+        assert_eq!(filter.feed(b"\x1b[6nvisible"), b"visible");
     }
 
     #[test]

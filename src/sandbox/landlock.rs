@@ -18,9 +18,17 @@
 //  2. Enforces read-only where bwrap uses ro-bind — Landlock's
 //     VFS-level checks catch writes even through /proc/self/fd
 //     or mmap(PROT_WRITE) on a read-only bind mount.
-//  3. Restricts network (V4, kernel ≥ 6.5) — in lockdown mode,
+//  3. Restricts network (V4, kernel ≥ 6.7) — in lockdown mode,
 //     denies all TCP bind/connect as defense-in-depth alongside
 //     bwrap's --unshare-net.
+//  4. Scopes abstract Unix sockets and signals (V6, kernel ≥ 6.12,
+//     best-effort) — blocks connecting to abstract sockets created
+//     outside the sandbox (e.g. the host's abstract X11 socket) and
+//     signalling host processes. Below V6 this layer is absent, so the
+//     backstop for those two classes then relies on bwrap's namespaces
+//     (the private netns fences abstract sockets whenever network is
+//     off); the pathname user bus is always a mount-namespace concern,
+//     not a Landlock one.
 //
 // Path selection philosophy:
 //  - System dirs (/usr, /etc, /opt, …) are read-only: agents
@@ -30,7 +38,7 @@
 //    restricted by the kernel's own permission checks.
 //  - /dev is read-write: bwrap creates a minimal private /dev
 //    (null, zero, random, urandom, tty). GPU passthrough needs
-//    write access to /dev/nvidia* and /dev/dri/*.
+//    write access to /dev/nvidia*, /dev/dri/*, and /dev/dxg on WSL2.
 //  - /tmp is read-write: language runtimes and build tools
 //    create temporary files here.
 //  - $HOME is a tmpfs: Landlock allows writes because the real
@@ -47,9 +55,10 @@ use crate::config::Config;
 use crate::config::MapSpec;
 use crate::output;
 use landlock::{
-    ABI, Access, AccessFs, AccessNet, NetPort, Ruleset, RulesetAttr,
-    RulesetCreatedAttr, RulesetStatus, path_beneath_rules,
+    ABI, Access, AccessFs, AccessNet, NetPort, PathBeneath, Ruleset,
+    RulesetAttr, RulesetCreatedAttr, RulesetStatus, Scope, path_beneath_rules,
 };
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
 const ABI_VERSION: ABI = ABI::V3;
@@ -60,6 +69,7 @@ pub fn apply(
     project_dir: &Path,
     mounted_ro_paths: &[PathBuf],
     mounted_rw_paths: &[PathBuf],
+    ecryptfs_lower_fds: &[OwnedFd],
     verbose: bool,
 ) -> Result<(), String> {
     if !config.landlock_enabled() {
@@ -72,13 +82,15 @@ pub fn apply(
         return Ok(());
     }
 
-    let fs_result = match do_apply(
+    let (ro_paths, rw_paths) = collect_landlock_paths(
         config,
         project_dir,
         mounted_ro_paths,
         mounted_rw_paths,
         verbose,
-    ) {
+    );
+
+    let fs_result = match do_apply(&ro_paths, &rw_paths, ecryptfs_lower_fds) {
         Ok(status) => match status {
             RulesetStatus::FullyEnforced => {
                 output::info("Landlock: fully enforced");
@@ -132,30 +144,85 @@ pub fn apply(
     // V4 network rules are stacked as a separate ruleset so
     // filesystem enforcement is preserved on kernels without
     // V4 support.
-    apply_net_rules(config, verbose)
+    apply_net_rules(config, &rw_paths, verbose)?;
+
+    // V6 scope rules (abstract Unix sockets + signals) are stacked as a
+    // third best-effort ruleset so the fs (V3) and net (V4) layers are
+    // preserved on kernels without V6.
+    apply_scope_rules(&rw_paths, verbose)
 }
 
-/// Collect paths that need read-only access and paths that
-/// need read-write access, then build and apply the ruleset.
+/// Stack the Landlock V6 scope ruleset: restrict connecting to abstract Unix
+/// sockets created outside the sandbox, and sending signals to processes
+/// outside it (advisory GHSA-frgp-q3qc-g78p). This is the layer that makes the
+/// documented "backstop that survives mount-namespace escapes" claim true for
+/// the abstract-socket and signal classes — without it, `--x11`/`--network`
+/// left the host's abstract X11 socket reachable and `--systemd-user` left host
+/// signalling open.
 ///
-/// Two rulesets are stacked:
-///  1. Filesystem (V3): ro/rw path rules. handle_access(all)
-///     means any filesystem operation not covered by a rule is
-///     denied — this is an allowlist, not a blocklist.
-///  2. Network (V4): TCP bind/connect rules, lockdown only.
-///     Stacked separately so V3-only kernels still get full
-///     filesystem protection.
-fn do_apply(
+/// Best-effort and non-fatal, unlike the fs ruleset: ABI V6 is very new
+/// (kernel ≥ 6.12), and `--lockdown` must keep working on the far more common
+/// older kernels where fs (V3) and net (V4) still enforce and the private
+/// netns already fences abstract sockets. So a kernel without V6 logs and
+/// continues even in lockdown. Intra-sandbox sockets and signals are
+/// unaffected; only crossing the sandbox boundary is scoped.
+fn apply_scope_rules(
+    rw_paths: &[PathBuf],
+    verbose: bool,
+) -> Result<(), String> {
+    // This is a separate stacked ruleset, and a Landlock layer that does not
+    // handle LANDLOCK_ACCESS_FS_REFER forbids every cross-directory rename/link
+    // for the restricted process (EXDEV) — even when another layer allows it.
+    // So this scope layer must also handle Refer and grant it on the same
+    // writable paths the fs ruleset does, or it would re-break reparenting
+    // (rustc's temp→deps rename, rustup, atomic saves). Refer is granted only
+    // on rw_paths, never on read-only paths, so reparenting into or out of a
+    // read-only/denied tree stays blocked. Best-effort: on kernels without
+    // Refer (< ABI v2) it is dropped, matching the pre-v2 "reparent denied"
+    // behavior; on kernels without scope (< V6) the scope part is dropped.
+    let result = Ruleset::default()
+        .handle_access(AccessFs::Refer)
+        .and_then(|r| r.scope(Scope::AbstractUnixSocket | Scope::Signal))
+        .and_then(landlock::Ruleset::create)
+        .and_then(|created| {
+            created
+                .add_rules(path_beneath_rules(rw_paths, AccessFs::Refer))?
+                .restrict_self()
+        });
+
+    match result {
+        Ok(status) => {
+            if verbose {
+                let enforced = match status.ruleset {
+                    RulesetStatus::FullyEnforced => "fully enforced",
+                    RulesetStatus::PartiallyEnforced => "partially enforced",
+                    RulesetStatus::NotEnforced => "not enforced (kernel < V6)",
+                };
+                output::verbose(&format!("Landlock V6 scope: {enforced}"));
+            }
+            Ok(())
+        }
+        // Never fatal, even in lockdown: see the function doc.
+        Err(e) => {
+            if verbose {
+                output::verbose(&format!("Landlock V6 scope: skipped ({e})"));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Resolve the read-only and read-write path sets for the active mode,
+/// computed once in `apply` so that the fs, net, and scope rulesets all grant
+/// `AccessFs::Refer` on the same writable paths.
+fn collect_landlock_paths(
     config: &Config,
     project_dir: &Path,
     mounted_ro_paths: &[PathBuf],
     mounted_rw_paths: &[PathBuf],
     verbose: bool,
-) -> Result<RulesetStatus, landlock::RulesetError> {
-    let access_all = AccessFs::from_all(ABI_VERSION);
-    let access_read = AccessFs::from_read(ABI_VERSION);
-
-    let (ro_paths, rw_paths) = if config.lockdown_enabled() {
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    if config.lockdown_enabled() {
         collect_lockdown_paths(config, project_dir, verbose)
     } else {
         collect_normal_paths_with_mounted_paths(
@@ -165,23 +232,48 @@ fn do_apply(
             mounted_rw_paths,
             verbose,
         )
-    };
+    }
+}
 
-    let status = Ruleset::default()
+/// Build and apply the filesystem (V3) ruleset: read-only rules on `ro_paths`,
+/// read-write (all access, including `Refer`) on `rw_paths`. `handle_access`
+/// covers every filesystem right, so any operation not granted by a rule is
+/// denied — an allowlist, not a blocklist. The net (V4) and scope (V6) layers
+/// are stacked separately by `apply` so a V3-only kernel still enforces this.
+fn do_apply(
+    ro_paths: &[PathBuf],
+    rw_paths: &[PathBuf],
+    ecryptfs_lower_fds: &[OwnedFd],
+) -> Result<RulesetStatus, landlock::RulesetError> {
+    let access_all = AccessFs::from_all(ABI_VERSION);
+    let access_read = AccessFs::from_read(ABI_VERSION);
+
+    let mut created = Ruleset::default()
         .handle_access(access_all)?
         .create()?
         .add_rules(path_beneath_rules(ro_paths, access_read))?
-        .add_rules(path_beneath_rules(rw_paths, access_all))?
-        .restrict_self()?;
+        .add_rules(path_beneath_rules(rw_paths, access_all))?;
+    // #243: eCryptfs opens the lower directory under the caller's credentials
+    // during readdir. Grant ReadDir only on the host-opened lower directory
+    // descriptors (which stay unmounted in the sandbox and are closed before
+    // exec).
+    for fd in ecryptfs_lower_fds {
+        created = created.add_rule(PathBeneath::new(fd, AccessFs::ReadDir))?;
+    }
+    let status = created.restrict_self()?;
 
     Ok(status.ruleset)
 }
 
-/// Apply Landlock V4 (kernel ≥ 6.5) network restrictions.
+/// Apply Landlock V4 (kernel ≥ 6.7) network restrictions.
 ///
 /// In lockdown mode with no allowed ports: handle BindTcp +
 /// ConnectTcp but add NO port rules → all TCP is denied. This
-/// is defense-in-depth alongside bwrap's --unshare-net.
+/// is defense-in-depth alongside bwrap's --unshare-net. The one
+/// exception is filtered egress (`--allow-host`): the ruleset then
+/// allows ConnectTcp to the in-sandbox proxy bridge's fixed port, or
+/// the child could not reach its only endpoint (the port is safe to
+/// name -- inside the private netns it exists only on loopback).
 ///
 /// In lockdown mode with allowed ports: handle BindTcp +
 /// ConnectTcp and add NetPort rules for each allowed port
@@ -191,8 +283,10 @@ fn do_apply(
 ///
 /// In normal mode: no network restrictions via Landlock.
 ///
-/// Best-effort when no allowed ports: silently skipped if kernel
-/// lacks V4 support (--unshare-net provides the isolation).
+/// Best-effort when no user ports are configured: silently skipped if
+/// the kernel lacks V4 support (--unshare-net provides the isolation).
+/// The filtered-mode bridge port does not change this: its rule is
+/// best-effort too, because the private netns stays up as the fence.
 ///
 /// Hard-fail when allowed ports are configured but V4 is
 /// unavailable: --unshare-net was already skipped so there
@@ -204,7 +298,11 @@ fn do_apply(
 /// is unrestricted. Seccomp blocks raw/packet sockets (the netlink route
 /// exception for getifaddrs() never applies in lockdown) but
 /// regular UDP datagrams can still be sent and received.
-fn apply_net_rules(config: &Config, verbose: bool) -> Result<(), String> {
+fn apply_net_rules(
+    config: &Config,
+    rw_paths: &[PathBuf],
+    verbose: bool,
+) -> Result<(), String> {
     if !config.lockdown_enabled() {
         return Ok(());
     }
@@ -214,16 +312,33 @@ fn apply_net_rules(config: &Config, verbose: bool) -> Result<(), String> {
         return Ok(());
     }
 
-    let allowed = config.allow_tcp_ports();
+    let user_ports = config.allow_tcp_ports();
+    // Filtered egress adds the in-sandbox proxy bridge's fixed port to
+    // the ConnectTcp allow set, or lockdown would deny the child its
+    // only reachable endpoint. Port-scoped and safe: inside the private
+    // netns that port exists only on loopback, where the bridge
+    // listens, and every other TCP operation stays denied.
+    let allowed = allowed_connect_ports(config);
 
+    // This stacked layer must also handle+grant Refer on the writable paths,
+    // or it forbids every cross-directory rename/link under lockdown (EXDEV):
+    // a Landlock layer that omits Refer blocks reparenting even when the fs
+    // layer allows it. Granted only on rw_paths (never read-only), so moving
+    // into/out of a read-only tree stays denied.
     let result = Ruleset::default()
         .handle_access(net_access)
+        .and_then(|r| r.handle_access(AccessFs::Refer))
         .and_then(landlock::Ruleset::create)
         .and_then(|r| {
-            let mut created = r;
-            for &port in allowed {
+            let mut created =
+                r.add_rules(path_beneath_rules(rw_paths, AccessFs::Refer))?;
+            for &port in &allowed {
                 created = created
                     .add_rule(NetPort::new(port, AccessNet::ConnectTcp))?;
+            }
+            for &port in allowed_bind_ports(config) {
+                created =
+                    created.add_rule(NetPort::new(port, AccessNet::BindTcp))?;
             }
             created.restrict_self()
         });
@@ -236,7 +351,12 @@ fn apply_net_rules(config: &Config, verbose: bool) -> Result<(), String> {
                 RulesetStatus::NotEnforced => "not enforced",
             };
 
-            if !allowed.is_empty() {
+            // Only the user's own --allow-tcp-port entries make V4
+            // mandatory: those skip --unshare-net, so without V4 there
+            // would be no network restriction at all. The filtered-mode
+            // bridge port does not -- the private netns stays up and is
+            // the real fence, so its rule rides along best-effort.
+            if !user_ports.is_empty() {
                 match status.ruleset {
                     RulesetStatus::FullyEnforced => {}
                     _ => {
@@ -267,16 +387,7 @@ fn apply_net_rules(config: &Config, verbose: bool) -> Result<(), String> {
             Ok(())
         }
         Err(e) => {
-            if allowed.is_empty() {
-                if verbose {
-                    output::verbose(
-                        "Landlock V4 net: unavailable \
-                         (kernel < 6.5, using \
-                         --unshare-net only)",
-                    );
-                }
-                Ok(())
-            } else {
+            if !user_ports.is_empty() {
                 Err(format!(
                     "Landlock V4 required for \
                      --allow-tcp-port but unavailable \
@@ -284,9 +395,42 @@ fn apply_net_rules(config: &Config, verbose: bool) -> Result<(), String> {
                      allowlist without network \
                      namespace — refusing to start"
                 ))
+            } else {
+                if verbose {
+                    output::verbose(
+                        "Landlock V4 net: unavailable \
+                         (kernel < 6.7, using \
+                         --unshare-net only)",
+                    );
+                }
+                Ok(())
             }
         }
     }
+}
+
+/// TCP ports the lockdown net ruleset allows ConnectTcp to: the user's
+/// `--allow-tcp-port` entries plus, in filtered-egress mode, the
+/// in-sandbox proxy bridge port (see apply_net_rules), plus every
+/// `--forward-port` -- each has a bridge on in-sandbox loopback, and
+/// like the proxy bridge port it names nothing else inside the netns --
+/// plus every `--publish-port`, so the agent can reach its own service.
+fn allowed_connect_ports(config: &Config) -> Vec<u16> {
+    let mut ports = config.allow_tcp_ports().to_vec();
+    if config.network_mode() == crate::config::NetworkMode::Filtered {
+        ports.push(crate::proxy::BRIDGE_PORT);
+    }
+    ports.extend_from_slice(config.forward_ports());
+    ports.extend_from_slice(config.publish_ports());
+    ports
+}
+
+/// TCP ports the lockdown net ruleset allows BindTcp to: every
+/// `--publish-port`, where the jailed service must listen for the
+/// publish bridge to reach it. Inside the private netns the port is only
+/// reachable on loopback and through that bridge.
+fn allowed_bind_ports(config: &Config) -> &[u16] {
+    config.publish_ports()
 }
 
 /// Lockdown paths: minimal set for a read-only sandbox.
@@ -534,22 +678,44 @@ fn collect_normal_paths_with_mounted_paths(
         rw.push(dot_local);
     }
 
-    // $HOME/.claude.json: read-write — Claude Code stores its
-    // auth token and settings here. Must be writable so the
-    // agent can update its own config during bootstrap.
-    // Command-specific agent state is a trusted capability
-    // (bwrap only mounts the file with agent_state enabled) and a
-    // user hide of ".claude" wins over the capability.
-    let claude_json = home.join(".claude.json");
-    if !private_home
-        && config.agent_state_enabled()
-        && !super::is_dotdir_denied(".claude", &config.hide_dotdirs, &[])
-        && claude_json.is_file()
-    {
-        if verbose {
-            output::verbose("Landlock: ~/.claude.json rw");
+    // File-shaped harness state needs an explicit Landlock write allowance;
+    // directory state is already covered by the normal home rules.
+    if !private_home && config.agent_state_enabled() {
+        for state in
+            config
+                .effective_harnesses()
+                .into_iter()
+                .flat_map(|harness| {
+                    crate::authority_inventory::resolve_harness_state(
+                        harness,
+                        crate::authority_inventory::LocationBasis::Home,
+                        crate::authority_inventory::Platform::Linux,
+                        &home,
+                    )
+                })
+        {
+            if !matches!(
+                state.authority.exposure,
+                crate::authority_inventory::ExposureMode::HarnessState {
+                    kind: crate::authority_inventory::StateKind::File,
+                    ..
+                }
+            ) || super::is_dotdir_denied(
+                crate::authority_inventory::state_hide_scope(state.authority),
+                &config.hide_dotdirs,
+                &[],
+            ) || !state.path.is_file()
+            {
+                continue;
+            }
+            if verbose {
+                output::verbose(&format!(
+                    "Landlock: {} rw",
+                    state.path.display()
+                ));
+            }
+            rw.push(state.path);
         }
-        rw.push(claude_json);
     }
 
     // claude_dir: read-write — custom directory for Claude Code
@@ -678,10 +844,24 @@ fn collect_normal_paths_with_mounted_paths(
     }
 
     // GPU devices: read-write — needed for CUDA/OpenCL/Vulkan
-    // workloads. Grants access to /dev/nvidia* and /dev/dri/*.
+    // workloads, including /dev/dxg on WSL2.
     // Controlled by --no-gpu config flag.
     if config.gpu_enabled() {
         collect_gpu_paths(&mut rw, verbose);
+    }
+
+    // KVM: read-write — bwrap binds /dev/kvm when --kvm is set, and
+    // landlock_wrapper_args forwards the flag here. The /dev rule above
+    // already covers the node; this one keeps KVM usable if that rule is
+    // ever narrowed.
+    if config.kvm_enabled() {
+        let kvm = PathBuf::from("/dev/kvm");
+        if super::path_exists(&kvm) {
+            if verbose {
+                output::verbose("Landlock: kvm /dev/kvm rw");
+            }
+            rw.push(kvm);
+        }
     }
 
     // Display runtime: only the selected Wayland socket is exposed.
@@ -709,6 +889,32 @@ fn collect_normal_paths_with_mounted_paths(
                 }
                 rw.push(socket);
             }
+        }
+    }
+
+    // Audio: read-write — Landlock runs INSIDE the bwrap sandbox, which
+    // bind-mounts the PipeWire/PulseAudio sockets when --audio is set;
+    // without matching rules here every access to the (visible) sockets
+    // is denied and audio silently breaks. Mirrors the Wayland socket
+    // rule above; /dev/snd covers pure-ALSA setups. Parent directories
+    // need no explicit grant: the root read-only rule already permits
+    // traversal down to these paths.
+    if config.audio_enabled() {
+        for socket in super::bwrap::audio_socket_paths() {
+            if verbose {
+                output::verbose(&format!(
+                    "Landlock: audio socket {} rw",
+                    socket.display()
+                ));
+            }
+            rw.push(socket);
+        }
+        let snd = PathBuf::from("/dev/snd");
+        if super::path_exists(&snd) {
+            if verbose {
+                output::verbose("Landlock: audio /dev/snd rw");
+            }
+            rw.push(snd);
         }
     }
 
@@ -827,7 +1033,7 @@ fn collect_tailscale_path(rw: &mut Vec<PathBuf>, sock: &Path, verbose: bool) {
 /// Grant rw access to GPU device nodes.
 ///
 /// Covers NVIDIA (/dev/nvidia0, /dev/nvidiactl, /dev/nvidia-uvm,
-/// etc.) and DRI (/dev/dri/card*, /dev/dri/renderD*). These are
+/// etc.), DRI (/dev/dri/card*, /dev/dri/renderD*), and WSL2 (/dev/dxg). These are
 /// needed for CUDA, OpenCL, and Vulkan workloads that some AI
 /// agents run (e.g. local model inference). Note: AMD RDNA GPUs
 /// are accessed through DRI, not separate device nodes.
@@ -854,6 +1060,14 @@ fn collect_gpu_paths(rw: &mut Vec<PathBuf>, verbose: bool) {
             output::verbose("Landlock: gpu /dev/dri rw");
         }
         rw.push(dri);
+    }
+
+    let dxg = PathBuf::from(super::WSL_GPU_DEVICE);
+    if super::is_wsl_gpu_device(&dxg) {
+        if verbose {
+            output::verbose("Landlock: gpu /dev/dxg rw");
+        }
+        rw.push(dxg);
     }
 }
 
@@ -913,7 +1127,9 @@ mod tests {
             ..Config::default()
         };
         // Should return without error or panic
-        assert!(apply(&config, Path::new("/tmp"), &[], &[], false).is_ok());
+        assert!(
+            apply(&config, Path::new("/tmp"), &[], &[], &[], false).is_ok()
+        );
     }
 
     #[test]
@@ -923,7 +1139,9 @@ mod tests {
         // On kernels without landlock this prints a warning;
         // on kernels with landlock it enforces rules.
         // Either way it must not panic.
-        assert!(apply(&config, Path::new("/tmp"), &[], &[], false).is_ok());
+        assert!(
+            apply(&config, Path::new("/tmp"), &[], &[], &[], false).is_ok()
+        );
     }
 
     #[test]
@@ -932,7 +1150,7 @@ mod tests {
             lockdown: Some(true),
             ..Config::default()
         };
-        let _ = apply(&config, Path::new("/tmp"), &[], &[], false);
+        let _ = apply(&config, Path::new("/tmp"), &[], &[], &[], false);
     }
 
     #[test]
@@ -942,7 +1160,9 @@ mod tests {
             no_landlock: Some(true),
             ..Config::default()
         };
-        assert!(apply(&config, Path::new("/tmp"), &[], &[], false).is_err());
+        assert!(
+            apply(&config, Path::new("/tmp"), &[], &[], &[], false).is_err()
+        );
     }
 
     #[test]
@@ -1043,6 +1263,48 @@ mod tests {
     }
 
     #[test]
+    fn inventory_file_state_receives_landlock_write_permission() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let home = std::env::temp_dir().join(format!(
+            "ai-jail-landlock-inventory-file-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let _home = EnvVarGuard::set("HOME", &home);
+        let file_state = crate::authority_inventory::resolve_harness_state(
+            "claude",
+            crate::authority_inventory::LocationBasis::Home,
+            crate::authority_inventory::Platform::Linux,
+            &home,
+        )
+        .into_iter()
+        .find(|state| {
+            matches!(
+                state.authority.exposure,
+                crate::authority_inventory::ExposureMode::HarnessState {
+                    kind: crate::authority_inventory::StateKind::File,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+        std::fs::write(&file_state.path, b"{}").unwrap();
+        let config = Config {
+            command: vec!["claude".into()],
+            private_home: Some(false),
+            agent_state: Some(true),
+            no_gpu: Some(true),
+            no_docker: Some(true),
+            ..Config::default()
+        };
+        let (_, writable) =
+            collect_normal_paths(&config, Path::new("/tmp/project"), false);
+        assert!(writable.contains(&file_state.path));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn lockdown_paths_root_is_readable() {
         let (ro, _) = collect_lockdown_paths(
             &Config::default(),
@@ -1094,6 +1356,26 @@ mod tests {
         assert!(!rw.iter().any(|p| {
             p == Path::new(crate::sandbox::bwrap::TAILSCALE_SOCKET)
         }));
+    }
+
+    #[test]
+    fn normal_paths_grant_dev_kvm_only_when_enabled() {
+        let dev_kvm = Path::new("/dev/kvm");
+        let config = Config {
+            no_gpu: Some(true),
+            no_docker: Some(true),
+            private_home: Some(false),
+            ..Config::default()
+        };
+        let (_ro, rw) = collect_normal_paths(&config, Path::new("/tmp"), false);
+        assert!(!rw.iter().any(|p| p == dev_kvm));
+
+        let config = Config {
+            kvm: Some(true),
+            ..config
+        };
+        let (_ro, rw) = collect_normal_paths(&config, Path::new("/tmp"), false);
+        assert_eq!(rw.iter().any(|p| p == dev_kvm), dev_kvm.exists());
     }
 
     #[test]
@@ -1312,6 +1594,32 @@ mod tests {
     }
 
     #[test]
+    fn normal_paths_audio_grants_nothing_without_validated_runtime_dir() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let tmp_root = std::env::temp_dir()
+            .join(format!("ai-jail-landlock-audio-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(tmp_root.join("pulse")).unwrap();
+        let _listener =
+            std::os::unix::net::UnixListener::bind(tmp_root.join("pipewire-0"))
+                .unwrap();
+        let _xdg = EnvVarGuard::set("XDG_RUNTIME_DIR", tmp_root.as_os_str());
+
+        let config = Config {
+            audio: Some(true),
+            ..Config::default()
+        };
+        let (_, rw) = collect_normal_paths(&config, Path::new("/tmp"), false);
+        // The bwrap side rejects this runtime dir, so Landlock must not
+        // grant anything under it either — the two stay in lockstep.
+        for sub in crate::sandbox::bwrap::AUDIO_SOCKET_SUBPATHS {
+            assert!(!rw.contains(&tmp_root.join(sub)));
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
     fn systemd_user_paths_absent_by_default_and_in_lockdown() {
         let _env = ENV_LOCK.lock().unwrap();
         let runtime = std::env::temp_dir().join(format!(
@@ -1397,7 +1705,15 @@ mod tests {
     fn apply_net_rules_normal_is_noop() {
         let config = Config::default();
         assert!(!config.lockdown_enabled());
-        assert!(apply_net_rules(&config, true).is_ok());
+        assert!(apply_net_rules(&config, &[], true).is_ok());
+    }
+
+    #[test]
+    fn apply_scope_rules_does_not_panic() {
+        // Kernel-independent smoke test: the V6 scope ruleset builds and
+        // applies (or degrades) without panicking on any kernel, and is
+        // non-fatal by contract. (advisory GHSA-frgp-q3qc-g78p)
+        let _ = apply_scope_rules(&[], false);
     }
 
     #[test]
@@ -1409,7 +1725,7 @@ mod tests {
         };
         // On macOS / kernels without V4: Ok (ABI_NET is empty).
         // On Linux with V4: Ok (deny-all TCP).
-        let _ = apply_net_rules(&config, true);
+        let _ = apply_net_rules(&config, &[], true);
     }
 
     #[test]
@@ -1424,7 +1740,7 @@ mod tests {
         // On Linux with V4: Ok (NetPort rules applied).
         // On Linux without V4 but with net ABI: Err (hard-fail
         //   because --unshare-net was skipped).
-        let _ = apply_net_rules(&config, true);
+        let _ = apply_net_rules(&config, &[], true);
     }
 
     /// Documents the failure-mode contract for the V4-unavailable +
@@ -1446,7 +1762,7 @@ mod tests {
             allow_tcp_ports: vec![32000],
             ..Config::default()
         };
-        if let Err(msg) = apply_net_rules(&config, false) {
+        if let Err(msg) = apply_net_rules(&config, &[], false) {
             assert!(
                 msg.contains("Landlock V4")
                     && msg.contains("refusing to start"),
@@ -1464,7 +1780,87 @@ mod tests {
         };
         // Empty ports → same as no ports → best-effort V4 or
         // fallback to --unshare-net only.
-        let _ = apply_net_rules(&config, true);
+        let _ = apply_net_rules(&config, &[], true);
+    }
+
+    #[test]
+    fn lockdown_allows_forwarded_ports() {
+        // Each forward has a bridge on in-sandbox loopback; lockdown's
+        // net ruleset must let the child connect to it.
+        let config = Config {
+            lockdown: Some(true),
+            forward_ports: vec![49374],
+            ..Config::default()
+        };
+        assert_eq!(allowed_connect_ports(&config), vec![49374]);
+        let config = Config {
+            allow_hosts: vec!["api.anthropic.com".into()],
+            ..config
+        };
+        assert_eq!(
+            allowed_connect_ports(&config),
+            vec![crate::proxy::BRIDGE_PORT, 49374]
+        );
+    }
+
+    #[test]
+    fn lockdown_lets_the_service_bind_and_reach_published_ports() {
+        let config = Config {
+            lockdown: Some(true),
+            forward_ports: vec![49374],
+            publish_ports: vec![4096],
+            ..Config::default()
+        };
+        assert_eq!(allowed_connect_ports(&config), vec![49374, 4096]);
+        assert_eq!(allowed_bind_ports(&config), &[4096]);
+        let forward_only = Config {
+            publish_ports: vec![],
+            ..config
+        };
+        assert!(allowed_bind_ports(&forward_only).is_empty());
+    }
+
+    #[test]
+    fn filtered_lockdown_allows_the_bridge_port() {
+        // Ruleset construction, kernel-independent: filtered egress
+        // under lockdown must allow ConnectTcp to the bridge port or
+        // the child cannot reach its only endpoint.
+        let config = Config {
+            lockdown: Some(true),
+            allow_hosts: vec!["api.anthropic.com".into()],
+            ..Config::default()
+        };
+        assert_eq!(
+            allowed_connect_ports(&config),
+            vec![crate::proxy::BRIDGE_PORT]
+        );
+        // User ports compose with it.
+        let config = Config {
+            allow_tcp_ports: vec![32000],
+            ..config
+        };
+        assert_eq!(
+            allowed_connect_ports(&config),
+            vec![32000, crate::proxy::BRIDGE_PORT]
+        );
+        // Without lockdown the net ruleset never applies, and the port
+        // list only matters there; non-filtered lockdown stays
+        // deny-all.
+        let plain = Config {
+            lockdown: Some(true),
+            ..Config::default()
+        };
+        assert!(allowed_connect_ports(&plain).is_empty());
+        // Filtered + lockdown must not hard-fail on kernels without V4:
+        // the bridge rule is best-effort (the netns is the fence), only
+        // user ports make V4 mandatory. On this kernel (≥ 6.7) the call
+        // succeeds; on older ones it returns Ok after skipping.
+        let filtered_only = Config {
+            lockdown: Some(true),
+            allow_hosts: vec!["api.anthropic.com".into()],
+            ..Config::default()
+        };
+        assert!(apply_net_rules(&filtered_only, &[], false).is_ok());
     }
 
     #[test]

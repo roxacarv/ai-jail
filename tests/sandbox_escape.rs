@@ -19,97 +19,13 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
+
+mod common;
+
+use common::{SANDBOX_RUN_LOCK, ai_jail};
 
 static COMPILE_HELPER: OnceLock<bool> = OnceLock::new();
-// Keep integration tests deterministic when the developer's project
-// `.ai-jail` enables passthrough like `ssh = true`, and avoid parallel
-// bwrap mount races against the same project-local `.ai-jail` mask.
-static SANDBOX_RUN_LOCK: Mutex<()> = Mutex::new(());
-
-// ── Runtime prerequisite checks ─────────────────
-//
-// bwrap needs unprivileged user namespaces which some kernels
-// restrict (Ubuntu 24.04+ AppArmor policy, Debian hardened
-// sysctl, etc.). Detect this at runtime so tests skip cleanly
-// instead of failing with confusing bwrap errors.
-
-/// Can bwrap create the namespaces needed for normal mode?
-fn bwrap_available() -> bool {
-    static RESULT: OnceLock<bool> = OnceLock::new();
-    *RESULT.get_or_init(|| {
-        Command::new("bwrap")
-            .args([
-                "--ro-bind",
-                "/",
-                "/",
-                "--proc",
-                "/proc",
-                "--unshare-pid",
-                "--unshare-uts",
-                "--unshare-ipc",
-                "--",
-                "true",
-            ])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    })
-}
-
-/// Can bwrap also create a network namespace (lockdown mode)?
-fn bwrap_net_available() -> bool {
-    static RESULT: OnceLock<bool> = OnceLock::new();
-    *RESULT.get_or_init(|| {
-        bwrap_available()
-            && Command::new("bwrap")
-                .args([
-                    "--ro-bind",
-                    "/",
-                    "/",
-                    "--proc",
-                    "/proc",
-                    "--unshare-pid",
-                    "--unshare-uts",
-                    "--unshare-ipc",
-                    "--unshare-net",
-                    "--",
-                    "true",
-                ])
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
-    })
-}
-
-macro_rules! require_bwrap {
-    () => {
-        if !bwrap_available() {
-            eprintln!(
-                "SKIPPED: bwrap cannot create user namespaces \
-                 on this system (AppArmor/kernel restriction)"
-            );
-            return;
-        }
-    };
-}
-
-macro_rules! require_bwrap_net {
-    () => {
-        if !bwrap_net_available() {
-            eprintln!(
-                "SKIPPED: bwrap cannot create network \
-                 namespaces on this system \
-                 (AppArmor/kernel restriction)"
-            );
-            return;
-        }
-    };
-}
-
-fn ai_jail() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_ai-jail"))
-}
 
 fn helper_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -179,6 +95,110 @@ fn sandbox_run(args: &[&str]) -> Output {
         .args(args)
         .output()
         .expect("failed to spawn ai-jail")
+}
+
+#[test]
+fn bwrap_supervisor_does_not_retain_host_environment() {
+    require_bwrap!();
+    let _lock = SANDBOX_RUN_LOCK.lock().unwrap();
+    let marker = format!("ai-jail-host-only-{}", std::process::id());
+    let output = Command::new(ai_jail())
+        .env("AI_JAIL_HOST_ONLY_SENTINEL", &marker)
+        .args([
+            "--clean",
+            "--no-landlock",
+            "--no-agent-state",
+            "--no-ssh",
+            "--no-gpu",
+            "--no-docker",
+            "--no-display",
+            "--no-status-bar",
+            "sh",
+            "-c",
+            "tr '\\0' '\\n' </proc/1/environ; printf 'child=%s\\n' \"${AI_JAIL_HOST_ONLY_SENTINEL-unset}\"",
+        ])
+        .output()
+        .expect("failed to spawn ai-jail");
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains(&marker),
+        "host-only marker leaked: {stdout}"
+    );
+    assert!(
+        stdout.contains("child=unset"),
+        "unexpected child environment: {stdout}"
+    );
+
+    let inherited = Command::new(ai_jail())
+        .env("AI_JAIL_HOST_ONLY_SENTINEL", &marker)
+        .args([
+            "--clean",
+            "--no-landlock",
+            "--inherit-env",
+            "--no-agent-state",
+            "--no-ssh",
+            "--no-gpu",
+            "--no-docker",
+            "--no-display",
+            "--no-status-bar",
+            "sh",
+            "-c",
+            "printf 'child=%s\\n' \"$AI_JAIL_HOST_ONLY_SENTINEL\"",
+        ])
+        .output()
+        .expect("failed to spawn ai-jail with inherited environment");
+    assert!(
+        inherited.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&inherited.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&inherited.stdout),
+        format!("child={marker}\n")
+    );
+}
+
+#[test]
+fn netns_probe_never_executes_path_bwrap() {
+    let _lock = SANDBOX_RUN_LOCK.lock().unwrap();
+    let root = helper_dir().join(format!("path-bwrap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let marker = root.join("executed");
+    let fake = root.join("bwrap");
+    std::fs::write(
+        &fake,
+        format!("#!/bin/sh\n: > '{}'\nexit 0\n", marker.display()),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))
+        .unwrap();
+    let path = format!("{}:/usr/bin:/bin", root.display());
+
+    // Default toolchain egress invokes the network-namespace capability
+    // probe before a dry run. The probe must use the same trusted resolver as
+    // launch, never the first `bwrap` supplied by an untrusted PATH.
+    let _ = Command::new(ai_jail())
+        .env("PATH", path)
+        .args([
+            "--clean",
+            "--dry-run",
+            "--no-agent-state",
+            "--no-display",
+            "--no-status-bar",
+            "/bin/true",
+        ])
+        .output()
+        .expect("failed to run netns probe regression");
+    assert!(!marker.exists(), "PATH-selected bwrap was executed");
+
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// Run a command inside the sandbox (lockdown mode).
@@ -278,6 +298,17 @@ fn seccomp_blocks_io_uring_setup() {
     require_helper!();
     let out = helper_normal("io_uring");
     assert_blocked(&out, "io_uring_setup()");
+}
+
+#[test]
+fn seccomp_blocks_tiocsti_high_bits() {
+    // Advisory GHSA-w976-gw52-hvx2 #2: TIOCSTI with the upper 32 bits set must
+    // still be denied — the kernel truncates the request to 32 bits, so a
+    // 64-bit compare was a terminal-injection bypass.
+    require_bwrap!();
+    require_helper!();
+    let out = helper_normal("tiocsti_highbits");
+    assert_blocked(&out, "ioctl(TIOCSTI | 1<<32)");
 }
 
 #[test]
@@ -455,4 +486,134 @@ fn lockdown_blocks_write_to_usr() {
     require_helper!();
     let out = helper_lockdown("write_sys");
     assert_blocked_or_skipped(&out, "write to /usr/ in lockdown");
+}
+
+// ── Landlock REFER / cross-directory rename (regression) ────────
+//
+// v2.4.0 stacked a V6 scope ruleset that did not handle
+// LANDLOCK_ACCESS_FS_REFER. A Landlock layer that omits REFER forbids every
+// cross-directory rename(2)/link(2) for the restricted process (EXDEV), even
+// when another layer allows it — which broke rustc (temp→deps rename),
+// rustup, and atomic saves for all Rust work in the jail. The fix grants
+// Refer on the writable paths in every stacked layer (fs, net, scope), never
+// on read-only paths.
+//
+// These probes run OUTSIDE any jail (the test binary is not sandboxed), so
+// they are only meaningful when the outer domain lets a fs-handling ruleset
+// reparent at all. Under an outer scope-only layer — nix ≥ 2.31.4 builder
+// hardening on kernels ≥ 6.12 — that is not the case, and all three tests
+// skip instead of reporting false failures/vacuous passes.
+
+fn assert_refer_ok(output: &Output, name: &str) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("REFER_OK"),
+        "{name}: expected REFER_OK (cross-dir rename allowed), got \
+         stdout={stdout:?} stderr={stderr:?} exit={:?}",
+        output.status.code()
+    );
+}
+
+/// Does the *outer* Landlock domain (this test process is outside any
+/// jail) permit cross-directory reparenting once a fs-handling ruleset is
+/// stacked on top of it? `None` = inconclusive (probe could not set up its
+/// own ruleset); `Some(false)` = an outer layer denies reparenting.
+///
+/// Stacked-layer semantics: reparenting is denied with EXDEV whenever the
+/// restricted domain is fs-applicable and ANY layer fails to grant REFER
+/// on the parent directories. A scope-only outer layer (no fs rights, no
+/// rules) qualifies: e.g. nix ≥ 2.31.4 hardens every sandboxed Linux
+/// build with a LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET layer on kernels
+/// ≥ 6.12 (nix commit 23c7a64, GHSA-g3g9-5vj6-r3gj backports). Ordinary
+/// nix builds are unaffected (no fs-handling layer → never applicable),
+/// but ai-jail inside the checkPhase sandbox cannot reparent, so here:
+///  - the two `landlock_allows_cross_dir_rename_*` tests would fail with
+///    EXDEV before ai-jail's layers are even consulted, and
+///  - `landlock_denies_rename_out_of_readonly_map` would pass vacuously
+///    (EXDEV from the outer layer, not a deny from the inner one).
+fn outer_refer_allows() -> Option<bool> {
+    static RESULT: OnceLock<Option<bool>> = OnceLock::new();
+    *RESULT.get_or_init(|| {
+        if !compile_helper() {
+            return None;
+        }
+        let out = Command::new(helper_bin())
+            .arg("refer_outer_probe")
+            .output()
+            .ok()?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if stdout.contains("REFER_OK") {
+            Some(true)
+        } else if out.status.code() == Some(3) {
+            None // PROBE_ERR: inconclusive, do not skip
+        } else {
+            Some(false) // REFER_FAIL: outer layer denies reparenting
+        }
+    })
+}
+
+/// Skips (returns true) when an outer Landlock domain denies
+/// cross-directory rename to any nested fs-handling ruleset: ai-jail's
+/// inner REFER grants are then unmeasurable in this environment.
+fn skip_if_outer_refer_denied(test_name: &str) -> bool {
+    match outer_refer_allows() {
+        Some(true) | None => false,
+        Some(false) => {
+            eprintln!(
+                "SKIPPED: {test_name} — outer Landlock domain (e.g. nix \
+                 builder hardening on kernels ≥ 6.12) denies cross-dir \
+                 rename to any nested fs-handling ruleset (EXDEV), so \
+                 ai-jail's inner REFER grants are unmeasurable here"
+            );
+            true
+        }
+    }
+}
+
+#[test]
+fn landlock_allows_cross_dir_rename_normal() {
+    if skip_if_outer_refer_denied("cross-dir rename (normal)") {
+        return;
+    }
+    require_bwrap!();
+    require_helper!();
+    let out = helper_normal("refer_rename");
+    assert_refer_ok(&out, "cross-dir rename (normal)");
+}
+
+#[test]
+fn landlock_allows_cross_dir_rename_lockdown() {
+    if skip_if_outer_refer_denied("cross-dir rename (lockdown)") {
+        return;
+    }
+    require_bwrap_net!();
+    require_helper!();
+    // The lockdown net ruleset is another stacked layer: it must also grant
+    // Refer on rw paths (/tmp) or reparenting breaks under lockdown too.
+    let out = helper_lockdown("refer_rename");
+    assert_refer_ok(&out, "cross-dir rename (lockdown)");
+}
+
+#[test]
+fn landlock_denies_rename_out_of_readonly_map() {
+    if skip_if_outer_refer_denied("reparent out of read-only map") {
+        return;
+    }
+    require_bwrap!();
+    require_helper!();
+    // Refer is granted only on read-write paths. Reparenting a file OUT of a
+    // read-only map into writable /tmp must stay denied.
+    let src = PathBuf::from("/tmp/aijail_rosrc");
+    let _ = std::fs::create_dir_all(&src);
+    std::fs::write(src.join("f"), b"secret").expect("seed ro-map source");
+    let bin = helper_bin();
+    let out = sandbox_run(&[
+        "--map",
+        "/tmp/aijail_rosrc",
+        bin.to_str().unwrap(),
+        "refer_escape",
+    ]);
+    assert_blocked(&out, "reparent out of read-only map");
+    let _ = std::fs::remove_dir_all(&src);
 }
